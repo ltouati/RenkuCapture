@@ -1,0 +1,27 @@
+name			renku_capture
+version			@VERSION@-1
+architecture	x86_64
+summary			"Screen Capture and Screen Recording Tool for RenkuOS built on GPUI"
+description		"RenkuCapture is a macOS-class screen capture and video recording tool for RenkuOS built on GPUI and BScreen::GetBitmap. Supports full-screen, window, and marquee selection PNG captures, bounded MJPEG AVI screen recording with atomic finalization, timer options, clipboard copy, animated floating HUD and preview toast, and .catkeys localization."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_capture = @VERSION@
+	app:renkucapture = @VERSION@
+	cmd:renku_capture = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuCapture"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuCapture"
+}
