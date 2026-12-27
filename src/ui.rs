@@ -329,11 +329,22 @@ struct CapturePalette {
 }
 
 fn to_gpui_image(shot: &CapturedImage) -> Option<Arc<RenderImage>> {
-    let mut bgra = shot.rgba.clone();
+    let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+        shot.width,
+        shot.height,
+        shot.rgba.clone(),
+    )?;
+    // Downscale preview backdrop to fit GPUI's single-tile sprite atlas (<= 860x490)
+    // so full-Retina 2048x1280 captures render crisply inside the capture stage.
+    let resized = image::DynamicImage::ImageRgba8(img)
+        .thumbnail(860, 490)
+        .to_rgba8();
+    let (w, h) = (resized.width(), resized.height());
+    let mut bgra = resized.into_raw();
     for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
-    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(shot.width, shot.height, bgra)?;
+    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec::smallvec![
         image::Frame::new(buf)
     ])))
