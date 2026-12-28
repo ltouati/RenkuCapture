@@ -38,13 +38,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CORNER_THUMB_TTL: Duration = Duration::from_secs(5);
 const RECORD_FPS: u32 = 10;
 
+const MAX_GPU_IMAGE_DIM: u32 = 1536;
+
 pub fn to_gpui_image(shot: &CapturedImage) -> Option<Arc<RenderImage>> {
-    // Convert RGBA -> BGRA as expected by GPUI's `RenderImage` / `image::Frame`.
-    let mut bgra = shot.rgba.clone();
+    // Convert RGBA -> BGRA as expected by GPUI's `RenderImage` / `image::Frame`,
+    // and cap dimensions well below GPUI's 2048px BladeAtlas page limit so
+    // full-screen 2048x1280 / 4K backdrops always upload cleanly.
+    let (w, h, mut bgra) = if shot.width > MAX_GPU_IMAGE_DIM || shot.height > MAX_GPU_IMAGE_DIM {
+        let src = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+            shot.width,
+            shot.height,
+            shot.rgba.clone(),
+        )?;
+        let scale = (MAX_GPU_IMAGE_DIM as f32 / shot.width as f32)
+            .min(MAX_GPU_IMAGE_DIM as f32 / shot.height as f32);
+        let nw = ((shot.width as f32 * scale).round() as u32).max(16);
+        let nh = ((shot.height as f32 * scale).round() as u32).max(16);
+        let resized =
+            image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle);
+        (nw, nh, resized.into_raw())
+    } else {
+        (shot.width, shot.height, shot.rgba.clone())
+    };
     for px_chunk in bgra.as_chunks_mut::<4>().0 {
         px_chunk.swap(0, 2);
     }
-    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(shot.width, shot.height, bgra)?;
+    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
     let frame = image::Frame::new(buf);
     Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
 }

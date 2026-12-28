@@ -275,7 +275,7 @@ fn render_hud_bar_strip(
                 .cursor_pointer()
                 .text_size(px(11.5))
                 .text_color(text)
-                .child(format!("{} ▾", catalog.tr("Options")))
+                .child(catalog.tr("Options").to_string())
                 .on_click(move |_, window, cx| on_options(window, cx)),
         )
         .child(
