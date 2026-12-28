@@ -50,16 +50,18 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/bin" "$STAGE_DIR/data/licenses" \
+  "$STAGE_DIR/data/deskbar/menu/Applications" \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Capture" "$OUT_DIR"
 
-cp "$BINARY" "$STAGE_DIR/apps/RenkuCapture"
-chmod 0755 "$STAGE_DIR/apps/RenkuCapture"
+cp "$BINARY" "$STAGE_DIR/apps/Capture"
+chmod 0755 "$STAGE_DIR/apps/Capture"
 
-python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/RenkuCapture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
-python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/RenkuCapture" \
+python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/Capture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
+python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/Capture" \
   "application/x-vnd.RenkuOS-Capture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
 
-ln -sf "../apps/RenkuCapture" "$STAGE_DIR/bin/renku-capture"
+ln -sf "../apps/Capture" "$STAGE_DIR/bin/renku-capture"
+ln -sf "../../../../apps/Capture" "$STAGE_DIR/data/deskbar/menu/Applications/Capture"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/catalogs/*.catkeys \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Capture/"
@@ -70,8 +72,9 @@ rm -f "$HPKG_PATH"
 "$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
-  "apps/RenkuCapture" \
+  "apps/Capture" \
   "bin/renku-capture" \
+  "data/deskbar/menu/Applications/Capture" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-Capture/en.catkeys"; do
   if ! grep -Fxq "$required" <<<"$PKG_PATHS"; then
