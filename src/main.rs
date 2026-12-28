@@ -6,7 +6,7 @@
 mod surfaces;
 mod ui;
 
-use crate::ui::open_capture_surface;
+use crate::ui::{AutoAction, open_capture_surface};
 use gpui::Application;
 use gpui_renku::RenkuPlatform;
 use renku_capture::capture::CaptureMode;
@@ -22,6 +22,9 @@ fn print_help() {
     println!();
     println!("Usage: renku-capture [options]");
     println!("  --mode <screen|window|selection|record|record-portion>  Initial capture mode");
+    println!("  --capture-now                                           Trigger capture immediately");
+    println!("  --record-seconds <N>                                    Record for N seconds then finalize");
+    println!("  --open-options                                          Open Options popover on launch");
     println!("  --install-shortcuts                                     Register PrintScreen & Ctrl+Shift+5");
     println!("  --dark / --light                                        Force Dark or Light theme");
     println!("  --locale <locale>                                       Override locale");
@@ -30,6 +33,7 @@ fn print_help() {
 
 fn main() -> ExitCode {
     let mut mode = CaptureMode::FullScreen;
+    let mut auto_action = AutoAction::None;
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
     let mut do_install_shortcuts = false;
@@ -42,6 +46,13 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--install-shortcuts" => do_install_shortcuts = true,
+            "--capture-now" => auto_action = AutoAction::CaptureNow,
+            "--open-options" => auto_action = AutoAction::OpenOptions,
+            "--record-seconds" => {
+                if let Some(secs) = args.next().and_then(|s| s.parse::<u64>().ok()) {
+                    auto_action = AutoAction::RecordSecs(secs.clamp(1, 60));
+                }
+            }
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
             "--locale" => locale_override = args.next(),
@@ -96,7 +107,16 @@ fn main() -> ExitCode {
             };
         }
         let metrics = query_desktop_metrics();
-        open_capture_surface(platform_for_run, metrics, theme, catalog, mode, settings, cx);
+        open_capture_surface(
+            platform_for_run,
+            metrics,
+            theme,
+            catalog,
+            mode,
+            settings,
+            auto_action,
+            cx,
+        );
     });
 
     ExitCode::SUCCESS

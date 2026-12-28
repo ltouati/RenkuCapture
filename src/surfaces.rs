@@ -10,10 +10,10 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, RenderImage, SharedString, StatefulInteractiveElement,
-    Styled, Task, Window, WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, rgba,
-    size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, RenderImage,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, WindowBounds, WindowKind,
+    WindowOptions, div, img, point, px, rgb, rgba, size,
 };
 use gpui_renku::RenkuPlatform;
 use image::{ImageBuffer, Rgba};
@@ -100,6 +100,7 @@ impl CornerThumbView {
         dims: (u32, u32),
         thumbnail: Option<Arc<RenderImage>>,
         is_video: bool,
+        close_after: Option<AnyWindowHandle>,
         cx: &mut App,
     ) {
         let rect = compute_corner_thumbnail_rect(metrics);
@@ -114,20 +115,27 @@ impl CornerThumbView {
             show: true,
             ..Default::default()
         };
-        platform
-            .open_window_with_flags(
-                floating_hud_window_flags(),
-                options,
-                cx,
-                move |window, cx| {
-                    cx.new(|cx| {
-                        Self::new(
-                            theme, catalog, saved_path, dims, thumbnail, is_video, window, cx,
-                        )
-                    })
-                },
-            )
-            .detach();
+        let open_task = platform.open_window_with_flags(
+            floating_hud_window_flags(),
+            options,
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    Self::new(
+                        theme, catalog, saved_path, dims, thumbnail, is_video, window, cx,
+                    )
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let _ = open_task.await;
+            if let Some(old) = close_after {
+                cx.update(|cx| {
+                    let _ = old.update(cx, |_, w, _| w.remove_window());
+                });
+            }
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -379,6 +387,8 @@ impl RecordingPillView {
         save_dir: PathBuf,
         rect: Option<CaptureRect>,
         include_cursor: bool,
+        auto_stop_secs: Option<u64>,
+        close_after: Option<AnyWindowHandle>,
         cx: &mut App,
     ) {
         let pill_rect = compute_recording_pill_rect(metrics);
@@ -394,28 +404,36 @@ impl RecordingPillView {
             ..Default::default()
         };
         let plat_clone = platform.clone();
-        platform
-            .open_window_with_flags(
-                floating_hud_window_flags(),
-                options,
-                cx,
-                move |window, cx| {
-                    cx.new(|cx| {
-                        Self::new(
-                            plat_clone,
-                            metrics,
-                            theme,
-                            catalog,
-                            save_dir,
-                            rect,
-                            include_cursor,
-                            window,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .detach();
+        let open_task = platform.open_window_with_flags(
+            floating_hud_window_flags(),
+            options,
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    Self::new(
+                        plat_clone,
+                        metrics,
+                        theme,
+                        catalog,
+                        save_dir,
+                        rect,
+                        include_cursor,
+                        auto_stop_secs,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let _ = open_task.await;
+            if let Some(old) = close_after {
+                cx.update(|cx| {
+                    let _ = old.update(cx, |_, w, _| w.remove_window());
+                });
+            }
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -427,11 +445,13 @@ impl RecordingPillView {
         save_dir: PathBuf,
         rect: Option<CaptureRect>,
         include_cursor: bool,
+        auto_stop_secs: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let pill_window: AnyWindowHandle = window.window_handle();
         let _ = std::fs::create_dir_all(&save_dir);
         let stem = timestamp_stem("Recording");
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -446,6 +466,14 @@ impl RecordingPillView {
                 let keep = this
                     .update(cx, |v, cx| {
                         if v.stopping {
+                            return false;
+                        }
+                        if let Some(limit) = auto_stop_secs
+                            && v.started.elapsed() >= Duration::from_secs(limit)
+                        {
+                            v.stopping = true;
+                            v.stop_flag.store(true, Ordering::Release);
+                            set_app_windows_hidden(true);
                             return false;
                         }
                         cx.notify();
@@ -509,7 +537,16 @@ impl RecordingPillView {
                             .unwrap_or((0, 0));
                         let thumb = last_frame.as_ref().and_then(to_gpui_image);
                         CornerThumbView::open(
-                            &platform, metrics, bg_theme, bg_catalog, path, dims, thumb, true, cx,
+                            &platform,
+                            metrics,
+                            bg_theme,
+                            bg_catalog,
+                            path,
+                            dims,
+                            thumb,
+                            true,
+                            Some(pill_window),
+                            cx,
                         );
                     }
                     _ => cx.quit(),
@@ -529,14 +566,15 @@ impl RecordingPillView {
         }
     }
 
-    fn stop_and_finalize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn stop_and_finalize(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         if self.stopping {
             return;
         }
         self.stopping = true;
         self.stop_flag.store(true, Ordering::Release);
+        // Hide pill immediately; keep window handle alive until background finalize
+        // finishes and opens CornerThumbView (prevents gpui-renku from exiting early).
         set_app_windows_hidden(true);
-        window.remove_window();
     }
 }
 
@@ -688,9 +726,14 @@ pub fn render_options_card(
             .text_color(text)
             .child(
                 div()
-                    .w(px(14.0))
-                    .text_color(accent)
-                    .child(if checked { "✓" } else { "" }),
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(checked, |el| {
+                        el.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(accent))
+                    }),
             )
             .child(label)
             .on_click(move |_, window, cx| cb(action, window, cx))
@@ -699,7 +742,7 @@ pub fn render_options_card(
     let cb: OptionsCallback = Arc::new(on_action);
 
     div()
-        .w(px(252.0))
+        .w(px(256.0))
         .p(px(8.0))
         .rounded(px(12.0))
         .bg(surface)

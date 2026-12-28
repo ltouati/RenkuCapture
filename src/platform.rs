@@ -342,7 +342,7 @@ pub fn pick_save_folder(initial_dir: &Path) -> Option<PathBuf> {
         renku_kit::user_home_dir("/boot/home")
     };
     let output = Command::new("/boot/system/bin/filepanel")
-        .args(["-l", "-k", "d", "-t", "Choose Save Folder", "-d"])
+        .args(["-l", "-1", "-k", "d", "-t", "Choose Save Folder", "-d"])
         .arg(&dir_arg)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

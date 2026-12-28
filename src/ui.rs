@@ -18,10 +18,11 @@ use crate::surfaces::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, Task, Window, WindowBounds,
-    WindowKind, WindowOptions, div, img, point, px, rgb, rgba, size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, RenderImage, SharedString, StatefulInteractiveElement,
+    Styled, Task, Window, WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, rgba,
+    size,
 };
 use gpui_renku::RenkuPlatform;
 use renku_capture::capture::{
@@ -44,9 +45,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Optional automated trigger for CLI scripting / end-to-end verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoAction {
+    None,
+    CaptureNow,
+    RecordSecs(u64),
+    OpenOptions,
+}
+
 /// Opens the appropriate initial Capture surface for `mode`:
 /// - Compact floating bottom-center HUD bar for `FullScreen` / `RecordFullScreen`
 /// - Full-screen interactive overlay (with bottom HUD bar) for `Selection` / `Window` / `RecordSelection`
+#[allow(clippy::too_many_arguments)]
 pub fn open_capture_surface(
     platform: Rc<RenkuPlatform>,
     metrics: DesktopMetrics,
@@ -54,15 +65,37 @@ pub fn open_capture_surface(
     catalog: Catalog,
     mode: CaptureMode,
     settings: CaptureSettings,
+    auto_action: AutoAction,
     cx: &mut App,
 ) {
     if mode.needs_overlay() {
-        open_overlay_window(platform, metrics, theme, catalog, mode, settings, cx);
+        open_overlay_window(
+            platform,
+            metrics,
+            theme,
+            catalog,
+            mode,
+            settings,
+            auto_action,
+            None,
+            cx,
+        );
     } else {
-        open_hud_bar_window(platform, metrics, theme, catalog, mode, settings, cx);
+        open_hud_bar_window(
+            platform,
+            metrics,
+            theme,
+            catalog,
+            mode,
+            settings,
+            auto_action,
+            None,
+            cx,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_hud_bar_window(
     platform: Rc<RenkuPlatform>,
     metrics: DesktopMetrics,
@@ -70,6 +103,8 @@ fn open_hud_bar_window(
     catalog: Catalog,
     mode: CaptureMode,
     settings: CaptureSettings,
+    auto_action: AutoAction,
+    close_after: Option<AnyWindowHandle>,
     cx: &mut App,
 ) {
     let hud = compute_hud_bar_rect(metrics);
@@ -85,20 +120,38 @@ fn open_hud_bar_window(
         ..Default::default()
     };
     let plat_clone = platform.clone();
-    platform
-        .open_window_with_flags(
-            floating_hud_window_flags(),
-            options,
-            cx,
-            move |window, cx| {
-                cx.new(|cx| {
-                    HudBarView::new(plat_clone, metrics, theme, catalog, mode, settings, window, cx)
-                })
-            },
-        )
-        .detach();
+    let open_task = platform.open_window_with_flags(
+        floating_hud_window_flags(),
+        options,
+        cx,
+        move |window, cx| {
+            cx.new(|cx| {
+                HudBarView::new(
+                    plat_clone,
+                    metrics,
+                    theme,
+                    catalog,
+                    mode,
+                    settings,
+                    auto_action,
+                    window,
+                    cx,
+                )
+            })
+        },
+    );
+    cx.spawn(async move |cx| {
+        let _ = open_task.await;
+        if let Some(old) = close_after {
+            cx.update(|cx| {
+                let _ = old.update(cx, |_, w, _| w.remove_window());
+            });
+        }
+    })
+    .detach();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_overlay_window(
     platform: Rc<RenkuPlatform>,
     metrics: DesktopMetrics,
@@ -106,6 +159,8 @@ fn open_overlay_window(
     catalog: Catalog,
     mode: CaptureMode,
     settings: CaptureSettings,
+    auto_action: AutoAction,
+    close_after: Option<AnyWindowHandle>,
     cx: &mut App,
 ) {
     // Capture clean desktop backdrop + live Z-order window list before opening overlay.
@@ -126,21 +181,37 @@ fn open_overlay_window(
         ..Default::default()
     };
     let plat_clone = platform.clone();
-    platform
-        .open_window_with_flags(
-            fullscreen_overlay_window_flags(),
-            options,
-            cx,
-            move |window, cx| {
-                cx.new(|cx| {
-                    OverlayView::new(
-                        plat_clone, metrics, theme, catalog, mode, settings, backdrop, windows,
-                        window, cx,
-                    )
-                })
-            },
-        )
-        .detach();
+    let open_task = platform.open_window_with_flags(
+        fullscreen_overlay_window_flags(),
+        options,
+        cx,
+        move |window, cx| {
+            cx.new(|cx| {
+                OverlayView::new(
+                    plat_clone,
+                    metrics,
+                    theme,
+                    catalog,
+                    mode,
+                    settings,
+                    backdrop,
+                    windows,
+                    auto_action,
+                    window,
+                    cx,
+                )
+            })
+        },
+    );
+    cx.spawn(async move |cx| {
+        let _ = open_task.await;
+        if let Some(old) = close_after {
+            cx.update(|cx| {
+                let _ = old.update(cx, |_, w, _| w.remove_window());
+            });
+        }
+    })
+    .detach();
 }
 
 type ModeCallback = Arc<dyn Fn(CaptureMode, &mut Window, &mut App)>;
@@ -369,8 +440,11 @@ fn execute_still_capture(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // Hide native BWindow(s) immediately so Capture UI never appears in the
+    // screenshot, but keep the GPUI window handle alive until CornerThumbView
+    // opens so gpui-renku's event loop does not exit while the async capture runs.
+    let old_window: AnyWindowHandle = window.window_handle();
     set_app_windows_hidden(true);
-    window.remove_window();
 
     let include_cursor = settings.include_cursor;
     let copy_to_clipboard = settings.copy_to_clipboard;
@@ -399,7 +473,16 @@ fn execute_still_capture(
                 let dims = (shot.width, shot.height);
                 let thumb = to_gpui_image(&shot);
                 CornerThumbView::open(
-                    &platform, metrics, theme, catalog, path, dims, thumb, false, cx,
+                    &platform,
+                    metrics,
+                    theme,
+                    catalog,
+                    path,
+                    dims,
+                    thumb,
+                    false,
+                    Some(old_window),
+                    cx,
                 );
             }
             Err(_) => {
@@ -437,11 +520,29 @@ impl HudBarView {
         catalog: Catalog,
         mode: CaptureMode,
         settings: CaptureSettings,
+        auto_action: AutoAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        if auto_action != AutoAction::None {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let _ = this.update_in(cx, |view, window, cx| match auto_action {
+                    AutoAction::CaptureNow => view.trigger_capture(window, cx),
+                    AutoAction::RecordSecs(secs) => {
+                        view.mode = CaptureMode::RecordFullScreen;
+                        view.run_immediate_capture_with_limit(Some(secs), window, cx);
+                    }
+                    AutoAction::OpenOptions => view.toggle_options_popover(cx),
+                    AutoAction::None => {}
+                });
+            })
+            .detach();
+        }
         Self {
             focus_handle,
             platform,
@@ -547,14 +648,24 @@ impl HudBarView {
             let theme = self.theme;
             let catalog = self.catalog.clone();
             let settings = self.settings.clone();
+            let old_window: AnyWindowHandle = window.window_handle();
             set_app_windows_hidden(true);
-            window.remove_window();
             cx.spawn(async move |_, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(65))
                     .await;
                 cx.update(|cx| {
-                    open_overlay_window(platform, metrics, theme, catalog, next, settings, cx);
+                    open_overlay_window(
+                        platform,
+                        metrics,
+                        theme,
+                        catalog,
+                        next,
+                        settings,
+                        AutoAction::None,
+                        Some(old_window),
+                        cx,
+                    );
                 });
             })
             .detach();
@@ -594,6 +705,15 @@ impl HudBarView {
     }
 
     fn run_immediate_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_immediate_capture_with_limit(None, window, cx);
+    }
+
+    fn run_immediate_capture_with_limit(
+        &mut self,
+        auto_stop_secs: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.transitioning {
             return;
         }
@@ -605,8 +725,8 @@ impl HudBarView {
             let catalog = self.catalog.clone();
             let save_dir = self.settings.save_dir.clone();
             let include_cursor = self.settings.include_cursor;
+            let old_window: AnyWindowHandle = window.window_handle();
             set_app_windows_hidden(true);
-            window.remove_window();
             RecordingPillView::open(
                 platform,
                 metrics,
@@ -615,6 +735,8 @@ impl HudBarView {
                 save_dir,
                 None,
                 include_cursor,
+                auto_stop_secs,
+                Some(old_window),
                 cx,
             );
         } else {
@@ -786,6 +908,7 @@ impl OverlayView {
         settings: CaptureSettings,
         backdrop: Option<Arc<RenderImage>>,
         windows: Vec<WindowCandidate>,
+        auto_action: AutoAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -806,6 +929,33 @@ impl OverlayView {
         })
         .clamp_to_screen(sw, sh);
 
+        let hovered_window = if mode == CaptureMode::Window && !windows.is_empty() {
+            Some(0)
+        } else {
+            None
+        };
+
+        if auto_action != AutoAction::None {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let _ = this.update_in(cx, |view, window, cx| match auto_action {
+                    AutoAction::CaptureNow => view.trigger_capture(window, cx),
+                    AutoAction::RecordSecs(secs) => {
+                        let target = view.target_physical_rect();
+                        view.run_immediate_capture_with_limit(target, Some(secs), window, cx);
+                    }
+                    AutoAction::OpenOptions => {
+                        view.options_open = true;
+                        cx.notify();
+                    }
+                    AutoAction::None => {}
+                });
+            })
+            .detach();
+        }
+
         Self {
             focus_handle,
             platform,
@@ -816,7 +966,7 @@ impl OverlayView {
             settings,
             backdrop,
             windows,
-            hovered_window: None,
+            hovered_window,
             selection,
             phys_screen: screen_size(),
             drag: None,
@@ -844,10 +994,23 @@ impl OverlayView {
             let theme = self.theme;
             let catalog = self.catalog.clone();
             let settings = self.settings.clone();
-            window.remove_window();
-            open_hud_bar_window(platform, metrics, theme, catalog, next, settings, cx);
+            let old_window: AnyWindowHandle = window.window_handle();
+            open_hud_bar_window(
+                platform,
+                metrics,
+                theme,
+                catalog,
+                next,
+                settings,
+                AutoAction::None,
+                Some(old_window),
+                cx,
+            );
         } else {
             self.mode = next;
+            if next == CaptureMode::Window && self.hovered_window.is_none() && !self.windows.is_empty() {
+                self.hovered_window = Some(0);
+            }
             cx.notify();
         }
     }
@@ -912,6 +1075,16 @@ impl OverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_immediate_capture_with_limit(target, None, window, cx);
+    }
+
+    fn run_immediate_capture_with_limit(
+        &mut self,
+        target: Option<CaptureRect>,
+        auto_stop_secs: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.transitioning {
             return;
         }
@@ -926,8 +1099,8 @@ impl OverlayView {
             let catalog = self.catalog.clone();
             let save_dir = self.settings.save_dir.clone();
             let include_cursor = self.settings.include_cursor;
+            let old_window: AnyWindowHandle = window.window_handle();
             set_app_windows_hidden(true);
-            window.remove_window();
             RecordingPillView::open(
                 platform,
                 metrics,
@@ -936,6 +1109,8 @@ impl OverlayView {
                 save_dir,
                 target,
                 include_cursor,
+                auto_stop_secs,
+                Some(old_window),
                 cx,
             );
         } else {
