@@ -71,7 +71,7 @@ if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
   [[ -x "$SETTYPE_TOOL" ]] && "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/Capture"
   rm -f "$RSRC_TMP"
 else
-  python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/Capture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" --require-bfs-attrs "$STAGE_DIR/apps/Capture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
 fi
 python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/Capture" \
   "application/x-vnd.RenkuOS-Capture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
@@ -86,6 +86,13 @@ sed "s/@VERSION@/$VERSION/g" "$ROOT_DIR/packaging/PackageInfo.in" > "$STAGE_DIR/
 HPKG_PATH="$OUT_DIR/renku_capture-${VERSION}-1-x86_64.hpkg"
 rm -f "$HPKG_PATH"
 "$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
+PKG_ATTRS="$("$PACKAGE_TOOL" list -a "$HPKG_PATH")"
+for req_attr in "<BEOS:ICON" "<BEOS:APP_SIG" "<BEOS:TYPE"; do
+  if ! grep -Fq "$req_attr" <<<"$PKG_ATTRS"; then
+    echo "Error: $HPKG_PATH is missing required BFS attribute '$req_attr'!" >&2
+    exit 1
+  fi
+done
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
   "apps/Capture" \
