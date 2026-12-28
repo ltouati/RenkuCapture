@@ -3,32 +3,36 @@
 
 #![forbid(unsafe_code)]
 
+mod surfaces;
 mod ui;
 
-use crate::ui::CaptureView;
-use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use crate::ui::open_capture_surface;
+use gpui::Application;
 use gpui_renku::RenkuPlatform;
 use renku_capture::capture::CaptureMode;
 use renku_capture::i18n::{APP_SIGNATURE, Catalog};
+use renku_capture::platform::query_desktop_metrics;
+use renku_capture::settings::CaptureSettings;
+use renku_capture::shortcuts::install_capture_shortcuts;
 use renku_kit::HaikuTheme;
 use std::process::ExitCode;
 
 fn print_help() {
-    println!("RenkuCapture — Screen Capture & Recording Tool for RenkuOS");
+    println!("Capture — Screen Capture & Recording Tool for RenkuOS");
     println!();
     println!("Usage: renku-capture [options]");
-    println!("  --mode <screen|window|selection|record>  Initial capture mode");
-    println!("  --demo                                   Show preview toast in HUD");
-    println!("  --dark / --light                         Force Dark or Light theme");
-    println!("  --locale <locale>                        Override locale");
-    println!("  -h, --help                               Show this help message");
+    println!("  --mode <screen|window|selection|record|record-portion>  Initial capture mode");
+    println!("  --install-shortcuts                                     Register PrintScreen & Ctrl+Shift+5");
+    println!("  --dark / --light                                        Force Dark or Light theme");
+    println!("  --locale <locale>                                       Override locale");
+    println!("  -h, --help                                              Show this help message");
 }
 
 fn main() -> ExitCode {
-    let mut mode = CaptureMode::Selection;
-    let mut demo_mode = false;
+    let mut mode = CaptureMode::FullScreen;
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
+    let mut do_install_shortcuts = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -37,17 +41,18 @@ fn main() -> ExitCode {
                 print_help();
                 return ExitCode::SUCCESS;
             }
-            "--demo" => demo_mode = true,
+            "--install-shortcuts" => do_install_shortcuts = true,
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
             "--locale" => locale_override = args.next(),
             "--mode" => {
                 if let Some(m) = args.next() {
                     mode = match m.as_str() {
-                        "screen" => CaptureMode::FullScreen,
                         "window" => CaptureMode::Window,
+                        "selection" => CaptureMode::Selection,
                         "record" => CaptureMode::RecordFullScreen,
-                        _ => CaptureMode::Selection,
+                        "record-portion" => CaptureMode::RecordSelection,
+                        _ => CaptureMode::FullScreen,
                     };
                 }
             }
@@ -55,7 +60,23 @@ fn main() -> ExitCode {
         }
     }
 
+    if do_install_shortcuts {
+        return match install_capture_shortcuts() {
+            Ok(msgs) => {
+                for m in msgs {
+                    println!("{m}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Capture: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let catalog = Catalog::load_for_locale(locale_override.as_deref());
+    let settings = CaptureSettings::load_default();
     let platform = match RenkuPlatform::new(APP_SIGNATURE) {
         Ok(p) => p,
         Err(e) => {
@@ -63,6 +84,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let platform_for_run = platform.clone();
 
     Application::with_platform(platform).run(move |cx| {
         let mut theme = HaikuTheme::from_system();
@@ -73,21 +95,8 @@ fn main() -> ExitCode {
                 HaikuTheme::light()
             };
         }
-        let bounds = Bounds::centered(None, size(px(960.0), px(650.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Capture".into()),
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| CaptureView::new(theme, catalog, mode, demo_mode, window, cx))
-        })
-        .detach();
+        let metrics = query_desktop_metrics();
+        open_capture_surface(platform_for_run, metrics, theme, catalog, mode, settings, cx);
     });
 
     ExitCode::SUCCESS

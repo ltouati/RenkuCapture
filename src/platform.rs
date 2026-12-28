@@ -1,11 +1,18 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::capture::{CaptureRect, CapturedImage};
+use crate::capture::{CaptureRect, CapturedImage, WindowCandidate};
+use crate::hud_layout::DesktopMetrics;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 #[cfg(target_os = "haiku")]
 mod haiku_ffi {
     use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+
+    const MAX_WINDOW_CANDIDATES: usize = 64;
 
     #[repr(C)]
     struct CaptureFrame {
@@ -13,6 +20,30 @@ mod haiku_ffi {
         height: u32,
         rgba: *mut u8,
         len: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CaptureWindowRaw {
+        token: i32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        title: [c_char; 128],
+    }
+
+    impl Default for CaptureWindowRaw {
+        fn default() -> Self {
+            Self {
+                token: 0,
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                title: [0; 128],
+            }
+        }
     }
 
     unsafe extern "C" {
@@ -26,6 +57,16 @@ mod haiku_ffi {
         ) -> i32;
         fn renku_capture_free_frame(frame: *mut CaptureFrame);
         fn renku_capture_screen_size(out_w: *mut u32, out_h: *mut u32);
+        fn renku_capture_list_windows(out: *mut CaptureWindowRaw, max_count: usize) -> i32;
+        fn renku_capture_set_app_windows_hidden(hidden: i32) -> i32;
+        fn renku_capture_install_shortcut(
+            settings_path: *const c_char,
+            command: *const c_char,
+            match_substr: *const c_char,
+            key_code: u32,
+            required_mods: u32,
+            forbidden_mods: u32,
+        ) -> i32;
     }
 
     pub fn screen_size() -> (u32, u32) {
@@ -36,6 +77,67 @@ mod haiku_ffi {
         (w.max(64), h.max(64))
     }
 
+    pub fn list_windows() -> Vec<WindowCandidate> {
+        let mut buf = [CaptureWindowRaw::default(); MAX_WINDOW_CANDIDATES];
+        // SAFETY: `buf` is a valid stack array of `MAX_WINDOW_CANDIDATES` elements.
+        let count = unsafe { renku_capture_list_windows(buf.as_mut_ptr(), buf.len()) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let n = (count as usize).min(buf.len());
+        let mut out = Vec::with_capacity(n);
+        for item in &buf[..n] {
+            // SAFETY: `item.title` is NUL-terminated by `strlcpy` in C++.
+            let title = unsafe { CStr::from_ptr(item.title.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            out.push(WindowCandidate {
+                token: item.token,
+                title,
+                rect: CaptureRect {
+                    x: item.x,
+                    y: item.y,
+                    w: item.w,
+                    h: item.h,
+                },
+            });
+        }
+        out
+    }
+
+    pub fn set_app_windows_hidden(hidden: bool) {
+        // SAFETY: Synchronous C++ bridge call locking each BWindow with a bounded timeout.
+        let _ = unsafe { renku_capture_set_app_windows_hidden(i32::from(hidden)) };
+    }
+
+    pub fn install_global_shortcut(
+        settings_path: &str,
+        command: &str,
+        match_substr: &str,
+        key_code: u32,
+        required_mods: u32,
+        forbidden_mods: u32,
+    ) -> bool {
+        let (Ok(c_path), Ok(c_cmd), Ok(c_match)) = (
+            CString::new(settings_path),
+            CString::new(command),
+            CString::new(match_substr),
+        ) else {
+            return false;
+        };
+        // SAFETY: All three CStrings remain alive for the duration of the synchronous FFI call.
+        unsafe {
+            renku_capture_install_shortcut(
+                c_path.as_ptr(),
+                c_cmd.as_ptr(),
+                c_match.as_ptr(),
+                key_code,
+                required_mods,
+                forbidden_mods,
+            ) == 0
+        }
+    }
+
     struct FrameGuard(CaptureFrame);
     impl Drop for FrameGuard {
         fn drop(&mut self) {
@@ -44,7 +146,10 @@ mod haiku_ffi {
         }
     }
 
-    pub fn capture_screen(rect: Option<CaptureRect>, include_cursor: bool) -> Result<CapturedImage, String> {
+    pub fn capture_screen(
+        rect: Option<CaptureRect>,
+        include_cursor: bool,
+    ) -> Result<CapturedImage, String> {
         let mut guard = FrameGuard(CaptureFrame {
             width: 0,
             height: 0,
@@ -84,6 +189,29 @@ mod haiku_ffi {
     }
 }
 
+pub fn display_scale_factor() -> f32 {
+    std::env::var("RENKU_SCALE_FACTOR")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| s.is_finite() && (1.0..=4.0).contains(s))
+        .unwrap_or(1.0)
+}
+
+pub fn query_desktop_metrics() -> DesktopMetrics {
+    let scale = display_scale_factor();
+    if let Some(raw) = renku_window::query_desktop_layout() {
+        DesktopMetrics::from_raw(raw, scale)
+    } else {
+        let (pw, ph) = screen_size();
+        DesktopMetrics {
+            screen_width: (pw as f32 / scale).max(640.0),
+            screen_height: (ph as f32 / scale).max(480.0),
+            scale_factor: scale,
+            ..DesktopMetrics::default()
+        }
+    }
+}
+
 pub fn screen_size() -> (u32, u32) {
     #[cfg(target_os = "haiku")]
     {
@@ -95,7 +223,86 @@ pub fn screen_size() -> (u32, u32) {
     }
 }
 
-pub fn capture_screen(rect: Option<CaptureRect>, include_cursor: bool) -> Result<CapturedImage, String> {
+pub fn list_windows() -> Vec<WindowCandidate> {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::list_windows()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        vec![
+            WindowCandidate {
+                token: 1,
+                title: "Terminal".into(),
+                rect: CaptureRect {
+                    x: 140,
+                    y: 100,
+                    w: 560,
+                    h: 360,
+                },
+            },
+            WindowCandidate {
+                token: 2,
+                title: "Preview".into(),
+                rect: CaptureRect {
+                    x: 420,
+                    y: 220,
+                    w: 640,
+                    h: 440,
+                },
+            },
+        ]
+    }
+}
+
+pub fn set_app_windows_hidden(hidden: bool) {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::set_app_windows_hidden(hidden);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = hidden;
+    }
+}
+
+pub fn install_global_shortcut(
+    settings_path: &str,
+    command: &str,
+    match_substr: &str,
+    key_code: u32,
+    required_mods: u32,
+    forbidden_mods: u32,
+) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::install_global_shortcut(
+            settings_path,
+            command,
+            match_substr,
+            key_code,
+            required_mods,
+            forbidden_mods,
+        )
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (
+            settings_path,
+            command,
+            match_substr,
+            key_code,
+            required_mods,
+            forbidden_mods,
+        );
+        false
+    }
+}
+
+pub fn capture_screen(
+    rect: Option<CaptureRect>,
+    include_cursor: bool,
+) -> Result<CapturedImage, String> {
     #[cfg(target_os = "haiku")]
     {
         haiku_ffi::capture_screen(rect, include_cursor)
@@ -103,7 +310,7 @@ pub fn capture_screen(rect: Option<CaptureRect>, include_cursor: bool) -> Result
     #[cfg(not(target_os = "haiku"))]
     {
         let _ = include_cursor;
-        let (sw, sh) = (960u32, 600u32);
+        let (sw, sh) = (1280u32, 800u32);
         let mut rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
         for y in 0..sh {
             for x in 0..sw {
@@ -114,10 +321,107 @@ pub fn capture_screen(rect: Option<CaptureRect>, include_cursor: bool) -> Result
                 rgba[idx + 3] = 255;
             }
         }
-        let full = CapturedImage { width: sw, height: sh, rgba };
+        let full = CapturedImage {
+            width: sw,
+            height: sh,
+            rgba,
+        };
         match rect {
             Some(r) => full.crop(r).ok_or_else(|| "crop failed".into()),
             None => Ok(full),
         }
     }
+}
+
+/// Opens the native Haiku folder picker (`filepanel -l -k d`) and returns the
+/// selected directory path (blocking; call off the UI thread).
+pub fn pick_save_folder(initial_dir: &Path) -> Option<PathBuf> {
+    let dir_arg = if initial_dir.is_dir() {
+        initial_dir.to_path_buf()
+    } else {
+        renku_kit::user_home_dir("/boot/home")
+    };
+    let output = Command::new("/boot/system/bin/filepanel")
+        .args(["-l", "-k", "d", "-t", "Choose Save Folder", "-d"])
+        .arg(&dir_arg)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let chosen = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    if chosen.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(chosen);
+    if path.is_absolute() && path.is_dir() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Opens a captured image in `/boot/system/apps/Preview` (or `/boot/system/bin/open`
+/// for videos or if Preview is absent).
+pub fn open_captured_file(path: &Path) {
+    let is_image = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+    if is_image && Path::new("/boot/system/apps/Preview").is_file() {
+        let _ = Command::new("/boot/system/apps/Preview")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return;
+    }
+    let _ = Command::new("/boot/system/bin/open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Moves `path` into Haiku's Desktop Trash (`~/Desktop/Trash`) without following
+/// symlinks or overwriting existing Trash entries, falling back to `remove_file`
+/// only when Trash is unavailable or on a different volume.
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let trash_dir = renku_kit::user_home_dir("/boot/home").join("Desktop/Trash");
+    let trash_is_real_dir = std::fs::symlink_metadata(&trash_dir)
+        .is_ok_and(|m| m.file_type().is_dir());
+    if trash_is_real_dir
+        && let Some(name) = path.file_name()
+    {
+        let base_name = name.to_string_lossy();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for attempt in 0u32..1000 {
+            let candidate = if attempt == 0 {
+                trash_dir.join(name)
+            } else {
+                trash_dir.join(format!("{stamp}_{attempt}_{base_name}"))
+            };
+            if std::fs::symlink_metadata(&candidate).is_err()
+                && std::fs::hard_link(path, &candidate).is_ok()
+            {
+                let _ = std::fs::remove_file(path);
+                return Ok(());
+            }
+        }
+    }
+    std::fs::remove_file(path).map_err(|e| format!("failed to remove file: {e}"))
 }

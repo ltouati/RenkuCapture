@@ -4,8 +4,45 @@
 #![forbid(unsafe_code)]
 
 use image::{ImageBuffer, Rgba};
-use std::io::Cursor;
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const fn o_nofollow() -> i32 {
+    0x20000
+}
+
+#[cfg(target_os = "haiku")]
+const fn o_nofollow() -> i32 {
+    0x0008_0000
+}
+
+#[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "haiku")))]
+const fn o_nofollow() -> i32 {
+    0
+}
+
+/// Allocates a collision-free output path `<dir>/<stem>.<ext>` (or `<stem>_N.<ext>`).
+pub fn unique_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    for n in 1u32..1000 {
+        let candidate = dir.join(format!("{stem}_{n}.{ext}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{stem}_{}_{seq}.{ext}", std::process::id()))
+}
 
 pub const MIN_SELECTION_PX: u32 = 16;
 pub const MAX_VIDEO_BYTES: usize = 64 * 1024 * 1024;
@@ -31,9 +68,163 @@ impl CaptureMode {
             CaptureMode::Window => "Window",
             CaptureMode::Selection => "Selection",
             CaptureMode::RecordFullScreen => "Record Screen",
-            CaptureMode::RecordSelection => "Record Region",
+            CaptureMode::RecordSelection => "Record Portion",
         }
     }
+
+    pub fn needs_overlay(self) -> bool {
+        matches!(
+            self,
+            CaptureMode::Window | CaptureMode::Selection | CaptureMode::RecordSelection
+        )
+    }
+}
+
+/// Live desktop window candidate in front-to-back Z-order (physical screen pixels).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCandidate {
+    pub token: i32,
+    pub title: String,
+    pub rect: CaptureRect,
+}
+
+/// Returns the index of the topmost window containing `(x, y)` in front-to-back Z-order.
+pub fn hit_test_window(windows: &[WindowCandidate], x: u32, y: u32) -> Option<usize> {
+    windows.iter().position(|w| {
+        x >= w.rect.x
+            && y >= w.rect.y
+            && x < w.rect.x.saturating_add(w.rect.w)
+            && y < w.rect.y.saturating_add(w.rect.h)
+    })
+}
+
+/// Interactive drag/resize handle for the selection marquee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarqueeHandle {
+    Move,
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+    CreateNew,
+}
+
+/// Hit-tests `(px, py)` against a marquee rectangle's 8 resize handles and interior.
+pub fn hit_test_marquee_handle(
+    rect: CaptureRect,
+    px: f32,
+    py: f32,
+    grab_radius: f32,
+) -> MarqueeHandle {
+    let l = rect.x as f32;
+    let t = rect.y as f32;
+    let r = rect.x.saturating_add(rect.w) as f32;
+    let b = rect.y.saturating_add(rect.h) as f32;
+    let g = grab_radius.max(6.0);
+
+    let near_l = (px - l).abs() <= g && py >= t - g && py <= b + g;
+    let near_r = (px - r).abs() <= g && py >= t - g && py <= b + g;
+    let near_t = (py - t).abs() <= g && px >= l - g && px <= r + g;
+    let near_b = (py - b).abs() <= g && px >= l - g && px <= r + g;
+
+    match (near_l, near_r, near_t, near_b) {
+        (true, _, true, _) => MarqueeHandle::TopLeft,
+        (_, true, true, _) => MarqueeHandle::TopRight,
+        (true, _, _, true) => MarqueeHandle::BottomLeft,
+        (_, true, _, true) => MarqueeHandle::BottomRight,
+        (_, _, true, _) => MarqueeHandle::Top,
+        (_, _, _, true) => MarqueeHandle::Bottom,
+        (true, _, _, _) => MarqueeHandle::Left,
+        (_, true, _, _) => MarqueeHandle::Right,
+        _ if px >= l && px <= r && py >= t && py <= b => MarqueeHandle::Move,
+        _ => MarqueeHandle::CreateNew,
+    }
+}
+
+/// Applies a pointer drag delta to `origin` according to `handle`, clamped cleanly
+/// to `[0, screen_w) × [0, screen_h)` with minimum size `MIN_SELECTION_PX`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_marquee_drag(
+    origin: CaptureRect,
+    handle: MarqueeHandle,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    screen_w: u32,
+    screen_h: u32,
+) -> CaptureRect {
+    let sw = screen_w.max(MIN_SELECTION_PX) as f32;
+    let sh = screen_h.max(MIN_SELECTION_PX) as f32;
+    let min_sz = MIN_SELECTION_PX as f32;
+    let dx = cur_x - start_x;
+    let dy = cur_y - start_y;
+
+    let mut l = origin.x as f32;
+    let mut t = origin.y as f32;
+    let mut r = origin.x.saturating_add(origin.w) as f32;
+    let mut b = origin.y.saturating_add(origin.h) as f32;
+
+    match handle {
+        MarqueeHandle::Move => {
+            let w = r - l;
+            let h = b - t;
+            l = (l + dx).clamp(0.0, (sw - w).max(0.0));
+            t = (t + dy).clamp(0.0, (sh - h).max(0.0));
+            r = l + w;
+            b = t + h;
+        }
+        MarqueeHandle::CreateNew => {
+            let x0 = start_x.clamp(0.0, sw);
+            let y0 = start_y.clamp(0.0, sh);
+            let x1 = cur_x.clamp(0.0, sw);
+            let y1 = cur_y.clamp(0.0, sh);
+            l = x0.min(x1);
+            r = x0.max(x1).max(l + min_sz).min(sw);
+            t = y0.min(y1);
+            b = y0.max(y1).max(t + min_sz).min(sh);
+        }
+        MarqueeHandle::TopLeft => {
+            l = (l + dx).clamp(0.0, r - min_sz);
+            t = (t + dy).clamp(0.0, b - min_sz);
+        }
+        MarqueeHandle::Top => {
+            t = (t + dy).clamp(0.0, b - min_sz);
+        }
+        MarqueeHandle::TopRight => {
+            r = (r + dx).clamp(l + min_sz, sw);
+            t = (t + dy).clamp(0.0, b - min_sz);
+        }
+        MarqueeHandle::Right => {
+            r = (r + dx).clamp(l + min_sz, sw);
+        }
+        MarqueeHandle::BottomRight => {
+            r = (r + dx).clamp(l + min_sz, sw);
+            b = (b + dy).clamp(t + min_sz, sh);
+        }
+        MarqueeHandle::Bottom => {
+            b = (b + dy).clamp(t + min_sz, sh);
+        }
+        MarqueeHandle::BottomLeft => {
+            l = (l + dx).clamp(0.0, r - min_sz);
+            b = (b + dy).clamp(t + min_sz, sh);
+        }
+        MarqueeHandle::Left => {
+            l = (l + dx).clamp(0.0, r - min_sz);
+        }
+    }
+
+    CaptureRect {
+        x: l.round().max(0.0) as u32,
+        y: t.round().max(0.0) as u32,
+        w: (r - l).round().max(min_sz) as u32,
+        h: (b - t).round().max(min_sz) as u32,
+    }
+    .clamp_to_screen(screen_w, screen_h)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +503,233 @@ fn push_chunk(dst: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     }
 }
 
+/// Unified screen recorder: encodes H.264 MP4 via `ffmpeg` when installed on
+/// the system, with automatic pure-Rust `MjpegAviWriter` (`.avi`) fallback.
+pub enum VideoRecorder {
+    Ffmpeg {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        temp_path: PathBuf,
+        final_path: PathBuf,
+        width: u32,
+        height: u32,
+        frames_written: usize,
+        finalized: bool,
+    },
+    MjpegAvi {
+        writer: MjpegAviWriter,
+        final_path: PathBuf,
+    },
+}
+
+impl VideoRecorder {
+    /// Starts a new video recorder targeting `<dir>/<stem>.mp4` (if `ffmpeg` is
+    /// available) or `<dir>/<stem>.avi` (pure-Rust MJPEG fallback).
+    pub fn start(dir: &Path, stem: &str, width: u32, height: u32, fps: u32) -> Self {
+        let w = width.clamp(16, 8192);
+        let h = height.clamp(16, 8192);
+        let fps = fps.clamp(1, 60);
+        // Ensure even dimensions for yuv420p H.264 compatibility.
+        let even_w = (w & !1).max(16);
+        let even_h = (h & !1).max(16);
+
+        let mp4_final = unique_output_path(dir, stem, "mp4");
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mp4_tmp = dir.join(format!(".{stem}.{}.{seq}.tmp.mp4", std::process::id()));
+        let ffmpeg_bin = find_ffmpeg_binary();
+
+        if let Some(bin) = ffmpeg_bin
+            && create_private_empty_file(&mp4_tmp)
+        {
+            let file_url = format!("file:{}", mp4_tmp.display());
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{even_w}x{even_h}"),
+                "-r",
+                &fps.to_string(),
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(&file_url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+            if let Ok(mut child) = cmd.spawn()
+                && let Some(stdin) = child.stdin.take()
+            {
+                return Self::Ffmpeg {
+                    child,
+                    stdin: Some(stdin),
+                    temp_path: mp4_tmp,
+                    final_path: mp4_final,
+                    width: even_w,
+                    height: even_h,
+                    frames_written: 0,
+                    finalized: false,
+                };
+            }
+            let _ = std::fs::remove_file(&mp4_tmp);
+        }
+
+        Self::MjpegAvi {
+            writer: MjpegAviWriter::new(w, h, fps),
+            final_path: unique_output_path(dir, stem, "avi"),
+        }
+    }
+
+    pub fn is_mp4(&self) -> bool {
+        matches!(self, Self::Ffmpeg { .. })
+    }
+
+    pub fn output_path(&self) -> &Path {
+        match self {
+            Self::Ffmpeg { final_path, .. } | Self::MjpegAvi { final_path, .. } => final_path,
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        match self {
+            Self::Ffmpeg { frames_written, .. } => *frames_written,
+            Self::MjpegAvi { writer, .. } => writer.frame_count(),
+        }
+    }
+
+    pub fn push_rgba_frame(&mut self, img: &CapturedImage) -> Result<(), String> {
+        match self {
+            Self::Ffmpeg {
+                stdin,
+                width,
+                height,
+                frames_written,
+                ..
+            } => {
+                if *frames_written >= MAX_VIDEO_FRAMES {
+                    return Err("recording frame budget reached".to_string());
+                }
+                let Some(pipe) = stdin.as_mut() else {
+                    return Err("encoder pipe closed".to_string());
+                };
+                if img.width < *width || img.height < *height {
+                    return Err("frame smaller than recorder dimensions".to_string());
+                }
+                if img.width == *width && img.height == *height {
+                    pipe.write_all(&img.rgba)
+                        .map_err(|e| format!("ffmpeg write failed: {e}"))?;
+                } else {
+                    // Crop by at most 1px when source had odd dimensions.
+                    let cropped = img
+                        .crop(CaptureRect {
+                            x: 0,
+                            y: 0,
+                            w: *width,
+                            h: *height,
+                        })
+                        .ok_or_else(|| "frame dimension mismatch".to_string())?;
+                    pipe.write_all(&cropped.rgba)
+                        .map_err(|e| format!("ffmpeg write failed: {e}"))?;
+                }
+                *frames_written += 1;
+                Ok(())
+            }
+            Self::MjpegAvi { writer, .. } => writer.push_rgba_frame(img),
+        }
+    }
+
+    pub fn finalize(mut self) -> Result<PathBuf, String> {
+        match &mut self {
+            Self::Ffmpeg {
+                child,
+                stdin,
+                temp_path,
+                final_path,
+                frames_written,
+                finalized,
+                ..
+            } => {
+                *finalized = true;
+                // Close stdin so ffmpeg flushes and writes the MP4 moov atom.
+                drop(stdin.take());
+                let status = child
+                    .wait()
+                    .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+                if *frames_written == 0 || !status.success() {
+                    let _ = std::fs::remove_file(&*temp_path);
+                    return Err("video encoding failed or empty".to_string());
+                }
+                std::fs::rename(&*temp_path, &*final_path)
+                    .map_err(|e| format!("failed to finalize MP4: {e}"))?;
+                Ok(final_path.clone())
+            }
+            Self::MjpegAvi { writer, final_path } => {
+                writer.finalize_atomic(final_path)?;
+                Ok(final_path.clone())
+            }
+        }
+    }
+}
+
+impl Drop for VideoRecorder {
+    fn drop(&mut self) {
+        if let Self::Ffmpeg {
+            child,
+            stdin,
+            temp_path,
+            finalized,
+            ..
+        } = self
+            && !*finalized
+        {
+            drop(stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(temp_path);
+        }
+    }
+}
+
+fn create_private_empty_file(path: &Path) -> bool {
+    let mut opts = OpenOptions::new();
+    opts.write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(o_nofollow());
+    opts.open(path).is_ok()
+}
+
+fn find_ffmpeg_binary() -> Option<PathBuf> {
+    for candidate in [
+        "/boot/system/bin/ffmpeg",
+        "/boot/home/config/non-packaged/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +741,53 @@ mod tests {
         assert!(r.y + r.h <= 768);
         assert!(r.w >= MIN_SELECTION_PX);
         assert!(r.h >= MIN_SELECTION_PX);
+    }
+
+    #[test]
+    fn hit_test_window_respects_front_to_back_z_order() {
+        let windows = vec![
+            WindowCandidate {
+                token: 10,
+                title: "Front".into(),
+                rect: CaptureRect { x: 100, y: 100, w: 200, h: 150 },
+            },
+            WindowCandidate {
+                token: 20,
+                title: "Back".into(),
+                rect: CaptureRect { x: 50, y: 50, w: 400, h: 300 },
+            },
+        ];
+        assert_eq!(hit_test_window(&windows, 150, 150), Some(0));
+        assert_eq!(hit_test_window(&windows, 60, 60), Some(1));
+        assert_eq!(hit_test_window(&windows, 600, 600), None);
+    }
+
+    #[test]
+    fn marquee_handle_hit_test_and_drag_resize_cleanly() {
+        let r = CaptureRect { x: 100, y: 100, w: 200, h: 150 };
+        assert_eq!(hit_test_marquee_handle(r, 100.0, 100.0, 10.0), MarqueeHandle::TopLeft);
+        assert_eq!(hit_test_marquee_handle(r, 300.0, 250.0, 10.0), MarqueeHandle::BottomRight);
+        assert_eq!(hit_test_marquee_handle(r, 200.0, 175.0, 10.0), MarqueeHandle::Move);
+        assert_eq!(hit_test_marquee_handle(r, 500.0, 500.0, 10.0), MarqueeHandle::CreateNew);
+
+        let moved = apply_marquee_drag(r, MarqueeHandle::Move, 200.0, 175.0, 250.0, 200.0, 1280, 800);
+        assert_eq!(moved, CaptureRect { x: 150, y: 125, w: 200, h: 150 });
+
+        let resized = apply_marquee_drag(r, MarqueeHandle::BottomRight, 300.0, 250.0, 360.0, 310.0, 1280, 800);
+        assert_eq!(resized, CaptureRect { x: 100, y: 100, w: 260, h: 210 });
+    }
+
+    #[test]
+    fn unique_output_path_deduplicates_existing_files() {
+        let dir = std::env::temp_dir().join(format!("renku_cap_uniq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = unique_output_path(&dir, "Screenshot_1", "png");
+        assert!(p1.ends_with("Screenshot_1.png"));
+        std::fs::write(&p1, b"x").unwrap();
+        let p2 = unique_output_path(&dir, "Screenshot_1", "png");
+        assert!(p2.ends_with("Screenshot_1_1.png"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

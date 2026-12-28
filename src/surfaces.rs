@@ -1,0 +1,780 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Floating auxiliary surfaces for Capture:
+//! - 5-second floating bottom-right corner thumbnail (`CornerThumbView`)
+//! - Compact top-right recording status pill (`RecordingPillView`)
+//! - Shared Options panel & HUD bar styling helpers
+
+#![forbid(unsafe_code)]
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, RenderImage, SharedString, StatefulInteractiveElement,
+    Styled, Task, Window, WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, rgba,
+    size,
+};
+use gpui_renku::RenkuPlatform;
+use image::{ImageBuffer, Rgba};
+use renku_capture::capture::{CaptureRect, CapturedImage, TimerDelay, VideoRecorder};
+use renku_capture::hud_layout::{
+    DesktopMetrics, compute_corner_thumbnail_rect, compute_recording_pill_rect,
+    floating_hud_window_flags,
+};
+use renku_capture::i18n::Catalog;
+use renku_capture::platform::{
+    capture_screen, move_to_trash, open_captured_file, set_app_windows_hidden,
+};
+use renku_capture::settings::{CaptureSettings, default_save_dir};
+use renku_kit::HaikuTheme;
+use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CORNER_THUMB_TTL: Duration = Duration::from_secs(5);
+const RECORD_FPS: u32 = 10;
+
+pub fn to_gpui_image(shot: &CapturedImage) -> Option<Arc<RenderImage>> {
+    // Convert RGBA -> BGRA as expected by GPUI's `RenderImage` / `image::Frame`.
+    let mut bgra = shot.rgba.clone();
+    for px_chunk in bgra.as_chunks_mut::<4>().0 {
+        px_chunk.swap(0, 2);
+    }
+    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(shot.width, shot.height, bgra)?;
+    let frame = image::Frame::new(buf);
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
+}
+
+pub fn timestamp_stem(prefix: &str) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{prefix}_{secs}")
+}
+
+pub struct CornerThumbView {
+    focus_handle: FocusHandle,
+    theme: HaikuTheme,
+    catalog: Catalog,
+    saved_path: PathBuf,
+    dims: (u32, u32),
+    thumbnail: Option<Arc<RenderImage>>,
+    is_video: bool,
+    hovered: bool,
+    copied: bool,
+    _dismiss_task: Task<()>,
+}
+
+impl CornerThumbView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        platform: &Rc<RenkuPlatform>,
+        metrics: DesktopMetrics,
+        theme: HaikuTheme,
+        catalog: Catalog,
+        saved_path: PathBuf,
+        dims: (u32, u32),
+        thumbnail: Option<Arc<RenderImage>>,
+        is_video: bool,
+        cx: &mut App,
+    ) {
+        let rect = compute_corner_thumbnail_rect(metrics);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(rect.x), px(rect.y)),
+                size(px(rect.width), px(rect.height)),
+            ))),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            ..Default::default()
+        };
+        platform
+            .open_window_with_flags(
+                floating_hud_window_flags(),
+                options,
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        Self::new(
+                            theme, catalog, saved_path, dims, thumbnail, is_video, window, cx,
+                        )
+                    })
+                },
+            )
+            .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        theme: HaikuTheme,
+        catalog: Catalog,
+        saved_path: PathBuf,
+        dims: (u32, u32),
+        thumbnail: Option<Arc<RenderImage>>,
+        is_video: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let dismiss_task = cx.spawn_in(window, async move |this, cx| {
+            let mut elapsed = Duration::ZERO;
+            let step = Duration::from_millis(250);
+            while elapsed < CORNER_THUMB_TTL {
+                cx.background_executor().timer(step).await;
+                let still_hovered = this
+                    .read_with(cx, |view, _| view.hovered)
+                    .unwrap_or(false);
+                if !still_hovered {
+                    elapsed += step;
+                }
+            }
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Some(img_ref) = view.thumbnail.take() {
+                    let _ = window.drop_image(img_ref);
+                }
+                cx.quit();
+            });
+        });
+        Self {
+            focus_handle,
+            theme,
+            catalog,
+            saved_path,
+            dims,
+            thumbnail,
+            is_video,
+            hovered: false,
+            copied: false,
+            _dismiss_task: dismiss_task,
+        }
+    }
+
+    fn dismiss_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(img_ref) = self.thumbnail.take() {
+            let _ = window.drop_image(img_ref);
+        }
+        cx.quit();
+    }
+}
+
+impl Render for CornerThumbView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let surface = if self.theme.is_dark() {
+            rgba(0x1f2329f4)
+        } else {
+            rgba(0xfafbfcf6)
+        };
+        let border = if self.theme.is_dark() {
+            rgba(0xffffff28)
+        } else {
+            rgba(0x00000022)
+        };
+        let text = rgb(self.theme.panel_text);
+        let sub = if self.theme.is_dark() {
+            rgb(0x9ea8b8)
+        } else {
+            rgb(0x5b6472)
+        };
+        let btn_bg = if self.theme.is_dark() {
+            rgba(0xffffff16)
+        } else {
+            rgba(0x0000000d)
+        };
+        let btn_hover = if self.theme.is_dark() {
+            rgba(0xffffff26)
+        } else {
+            rgba(0x00000018)
+        };
+
+        let copy_label: SharedString = if self.copied {
+            self.catalog.tr("Copied!").to_string().into()
+        } else {
+            self.catalog.tr("Copy").to_string().into()
+        };
+        let trash_label: SharedString = self.catalog.tr("Trash").to_string().into();
+        let subtitle: SharedString = if self.is_video {
+            let ext = self
+                .saved_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4")
+                .to_ascii_uppercase();
+            format!("Saved {ext}").into()
+        } else {
+            format!("{} × {}", self.dims.0, self.dims.1).into()
+        };
+
+        div()
+            .id("corner-thumb-root")
+            .track_focus(&self.focus_handle)
+            .on_hover(cx.listener(|this, hovered, _, _| {
+                this.hovered = *hovered;
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.dismiss_and_quit(window, cx);
+                }
+            }))
+            .w_full()
+            .h_full()
+            .p(px(8.0))
+            .rounded(px(12.0))
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("corner-thumb-preview")
+                    .flex_1()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .overflow_hidden()
+                    .bg(rgb(0x111419))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        open_captured_file(&this.saved_path);
+                        this.dismiss_and_quit(window, cx);
+                    }))
+                    .when_some(self.thumbnail.clone(), |el, thumb| {
+                        el.child(img(thumb).w_full().h_full())
+                    })
+                    .when(self.thumbnail.is_none(), |el| {
+                        el.flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xdbe2ee))
+                            .child(subtitle.clone())
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(sub)
+                            .truncate()
+                            .child(subtitle),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("thumb-copy-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(btn_bg)
+                                    .hover(|s| s.bg(btn_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(text)
+                                    .child(copy_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            this.saved_path.display().to_string(),
+                                        ));
+                                        this.copied = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("thumb-trash-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(btn_bg)
+                                    .hover(|s| s.bg(rgba(0xd9302533)))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xe05252))
+                                    .child(trash_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let _ = move_to_trash(&this.saved_path);
+                                        this.dismiss_and_quit(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("thumb-dismiss-btn")
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(99.0))
+                                    .hover(|s| s.bg(btn_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(sub)
+                                    .child("×")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_and_quit(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .with_appear_transition(
+                "corner-thumb-enter",
+                Transition::move_edge(Edge::Bottom, 16.0).combined(Transition::opacity_from(0.5)),
+                Motion::ease_out(ms(200)),
+            )
+    }
+}
+
+pub struct RecordingPillView {
+    focus_handle: FocusHandle,
+    theme: HaikuTheme,
+    catalog: Catalog,
+    started: Instant,
+    stop_flag: Arc<AtomicBool>,
+    stopping: bool,
+    _tick_task: Task<()>,
+}
+
+impl RecordingPillView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        platform: Rc<RenkuPlatform>,
+        metrics: DesktopMetrics,
+        theme: HaikuTheme,
+        catalog: Catalog,
+        save_dir: PathBuf,
+        rect: Option<CaptureRect>,
+        include_cursor: bool,
+        cx: &mut App,
+    ) {
+        let pill_rect = compute_recording_pill_rect(metrics);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(pill_rect.x), px(pill_rect.y)),
+                size(px(pill_rect.width), px(pill_rect.height)),
+            ))),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        let plat_clone = platform.clone();
+        platform
+            .open_window_with_flags(
+                floating_hud_window_flags(),
+                options,
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        Self::new(
+                            plat_clone,
+                            metrics,
+                            theme,
+                            catalog,
+                            save_dir,
+                            rect,
+                            include_cursor,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        platform: Rc<RenkuPlatform>,
+        metrics: DesktopMetrics,
+        theme: HaikuTheme,
+        catalog: Catalog,
+        save_dir: PathBuf,
+        rect: Option<CaptureRect>,
+        include_cursor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let _ = std::fs::create_dir_all(&save_dir);
+        let stem = timestamp_stem("Recording");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let bg_stop = stop_flag.clone();
+
+        // UI timer tick (2Hz for smooth blinking dot and MM:SS counter, zero encoding on UI thread).
+        let tick_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let keep = this
+                    .update(cx, |v, cx| {
+                        if v.stopping {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        });
+
+        // Own VideoRecorder completely on the background thread (capture + encode + finalize).
+        let bg_theme = theme;
+        let bg_catalog = catalog.clone();
+        let pill_weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let finished = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let frame_interval = Duration::from_millis(1000 / RECORD_FPS as u64);
+                    let mut recorder: Option<VideoRecorder> = None;
+                    let mut last_frame: Option<CapturedImage> = None;
+                    while !bg_stop.load(Ordering::Acquire) {
+                        let tick_start = Instant::now();
+                        if let Ok(frame) = capture_screen(rect, include_cursor) {
+                            let rec = recorder.get_or_insert_with(|| {
+                                VideoRecorder::start(
+                                    &save_dir,
+                                    &stem,
+                                    frame.width,
+                                    frame.height,
+                                    RECORD_FPS,
+                                )
+                            });
+                            let push_ok = rec.push_rgba_frame(&frame).is_ok();
+                            last_frame = Some(frame);
+                            if !push_ok {
+                                break;
+                            }
+                        }
+                        if let Some(rem) = frame_interval.checked_sub(tick_start.elapsed()) {
+                            std::thread::sleep(rem);
+                        }
+                    }
+                    let path = recorder.and_then(|r| r.finalize().ok());
+                    (path, last_frame)
+                })
+                .await;
+
+            cx.update(|cx| {
+                let _ = pill_weak.update(cx, |v, _| {
+                    v.stopping = true;
+                });
+                match finished {
+                    (Some(path), last_frame) => {
+                        let dims = last_frame
+                            .as_ref()
+                            .map(|f| (f.width, f.height))
+                            .unwrap_or((0, 0));
+                        let thumb = last_frame.as_ref().and_then(to_gpui_image);
+                        CornerThumbView::open(
+                            &platform, metrics, bg_theme, bg_catalog, path, dims, thumb, true, cx,
+                        );
+                    }
+                    _ => cx.quit(),
+                }
+            });
+        })
+        .detach();
+
+        Self {
+            focus_handle,
+            theme,
+            catalog,
+            started: Instant::now(),
+            stop_flag,
+            stopping: false,
+            _tick_task: tick_task,
+        }
+    }
+
+    fn stop_and_finalize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        if self.stopping {
+            return;
+        }
+        self.stopping = true;
+        self.stop_flag.store(true, Ordering::Release);
+        set_app_windows_hidden(true);
+        window.remove_window();
+    }
+}
+
+impl Render for RecordingPillView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let secs = self.started.elapsed().as_secs();
+        let timer_text: SharedString = format!("{:02}:{:02}", secs / 60, secs % 60).into();
+        let dot_bright = (self.started.elapsed().as_millis() / 500) % 2 == 0;
+        let dot_color = if dot_bright {
+            rgb(0xff3b30)
+        } else {
+            rgba(0xff3b3088)
+        };
+        let bg = if self.theme.is_dark() {
+            rgba(0x1c2026f2)
+        } else {
+            rgba(0xf9fafbf6)
+        };
+        let border = if self.theme.is_dark() {
+            rgba(0xffffff26)
+        } else {
+            rgba(0x00000022)
+        };
+        let text = rgb(self.theme.panel_text);
+
+        div()
+            .id("recording-pill-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.stop_and_finalize(window, cx);
+                }
+            }))
+            .w_full()
+            .h_full()
+            .px(px(12.0))
+            .rounded(px(19.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(dot_color))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(text)
+                            .child(timer_text),
+                    ),
+            )
+            .child(
+                div()
+                    .id("recording-stop-btn")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(0xd93025))
+                    .hover(|s| s.bg(rgb(0xef4444)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(rgb(0xffffff))
+                    .child(self.catalog.tr("Stop").to_string())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.stop_and_finalize(window, cx);
+                    })),
+            )
+    }
+}
+
+/// Shared callback actions emitted by the Options panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionsAction {
+    SaveToDesktop,
+    ChooseFolder,
+    SetTimer(TimerDelay),
+    ToggleCursor,
+    ToggleRememberSelection,
+    ToggleClipboard,
+}
+
+type OptionsCallback = Arc<dyn Fn(OptionsAction, &mut Window, &mut App)>;
+
+/// Renders the macOS-style Options menu card (reused in both standalone popover
+/// and full-screen overlay modes).
+pub fn render_options_card(
+    theme: &HaikuTheme,
+    catalog: &Catalog,
+    settings: &CaptureSettings,
+    on_action: impl Fn(OptionsAction, &mut Window, &mut App) + Clone + 'static,
+) -> gpui::AnyElement {
+    let surface = if theme.is_dark() {
+        rgba(0x22262ef8)
+    } else {
+        rgba(0xfbfcfdf8)
+    };
+    let border = if theme.is_dark() {
+        rgba(0xffffff26)
+    } else {
+        rgba(0x00000020)
+    };
+    let sep = if theme.is_dark() {
+        rgba(0xffffff18)
+    } else {
+        rgba(0x00000014)
+    };
+    let text = rgb(theme.panel_text);
+    let muted = if theme.is_dark() {
+        rgb(0x9aa4b2)
+    } else {
+        rgb(0x636c7a)
+    };
+    let hover_bg = if theme.is_dark() {
+        rgba(0xffffff18)
+    } else {
+        rgba(0x0000000f)
+    };
+    let accent = rgb(theme.control_highlight);
+
+    let is_desktop = settings.save_dir == default_save_dir();
+    let folder_label = if is_desktop {
+        catalog.tr("Other Location…").to_string()
+    } else {
+        format!("{}…", settings.save_dir_label())
+    };
+
+    let row = move |id: &'static str,
+                    checked: bool,
+                    label: String,
+                    action: OptionsAction,
+                    cb: OptionsCallback| {
+        div()
+            .id(id)
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(12.0))
+            .text_color(text)
+            .child(
+                div()
+                    .w(px(14.0))
+                    .text_color(accent)
+                    .child(if checked { "✓" } else { "" }),
+            )
+            .child(label)
+            .on_click(move |_, window, cx| cb(action, window, cx))
+    };
+
+    let cb: OptionsCallback = Arc::new(on_action);
+
+    div()
+        .w(px(252.0))
+        .p(px(8.0))
+        .rounded(px(12.0))
+        .bg(surface)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(2.0))
+                .text_size(px(10.5))
+                .text_color(muted)
+                .child(catalog.tr("Save to").to_string()),
+        )
+        .child(row(
+            "opt-save-desktop",
+            is_desktop,
+            catalog.tr("Desktop").to_string(),
+            OptionsAction::SaveToDesktop,
+            cb.clone(),
+        ))
+        .child(row(
+            "opt-save-other",
+            !is_desktop,
+            folder_label,
+            OptionsAction::ChooseFolder,
+            cb.clone(),
+        ))
+        .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(sep))
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(2.0))
+                .text_size(px(10.5))
+                .text_color(muted)
+                .child(catalog.tr("Timer").to_string()),
+        )
+        .child(row(
+            "opt-timer-none",
+            settings.timer == TimerDelay::None,
+            catalog.tr("None").to_string(),
+            OptionsAction::SetTimer(TimerDelay::None),
+            cb.clone(),
+        ))
+        .child(row(
+            "opt-timer-5",
+            settings.timer == TimerDelay::FiveSec,
+            catalog.tr("5 Seconds").to_string(),
+            OptionsAction::SetTimer(TimerDelay::FiveSec),
+            cb.clone(),
+        ))
+        .child(row(
+            "opt-timer-10",
+            settings.timer == TimerDelay::TenSec,
+            catalog.tr("10 Seconds").to_string(),
+            OptionsAction::SetTimer(TimerDelay::TenSec),
+            cb.clone(),
+        ))
+        .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(sep))
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(2.0))
+                .text_size(px(10.5))
+                .text_color(muted)
+                .child(catalog.tr("Options").to_string()),
+        )
+        .child(row(
+            "opt-cursor",
+            settings.include_cursor,
+            catalog.tr("Show Mouse Pointer").to_string(),
+            OptionsAction::ToggleCursor,
+            cb.clone(),
+        ))
+        .child(row(
+            "opt-remember",
+            settings.remember_selection,
+            catalog.tr("Remember Last Selection").to_string(),
+            OptionsAction::ToggleRememberSelection,
+            cb.clone(),
+        ))
+        .child(row(
+            "opt-clipboard",
+            settings.copy_to_clipboard,
+            catalog.tr("Copy to Clipboard").to_string(),
+            OptionsAction::ToggleClipboard,
+            cb,
+        ))
+        .with_appear_transition(
+            "options-card-enter",
+            Transition::move_edge(Edge::Bottom, 10.0).combined(Transition::opacity_from(0.5)),
+            Motion::ease_out(ms(160)),
+        )
+        .into_any_element()
+}

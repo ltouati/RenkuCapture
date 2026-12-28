@@ -49,12 +49,14 @@ fi
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
-mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/bin" "$STAGE_DIR/data/licenses" \
+mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/bin" "$STAGE_DIR/boot/post-install" "$STAGE_DIR/data/licenses" \
   "$STAGE_DIR/data/deskbar/menu/Applications" \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Capture" "$OUT_DIR"
 
 cp "$BINARY" "$STAGE_DIR/apps/Capture"
 chmod 0755 "$STAGE_DIR/apps/Capture"
+cp "$ROOT_DIR/packaging/renku_capture_post_install.sh" "$STAGE_DIR/boot/post-install/renku_capture_post_install.sh"
+chmod 0755 "$STAGE_DIR/boot/post-install/renku_capture_post_install.sh"
 
 RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"; [[ -x "$RC_TOOL" ]] || RC_TOOL="$(command -v rc 2>/dev/null || true)"
 XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"; [[ -x "$XRES_TOOL" ]] || XRES_TOOL="$(command -v xres 2>/dev/null || true)"
@@ -88,6 +90,7 @@ PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
   "apps/Capture" \
   "bin/renku-capture" \
+  "boot/post-install/renku_capture_post_install.sh" \
   "data/deskbar/menu/Applications/Capture" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-Capture/en.catkeys"; do

@@ -19,7 +19,9 @@ fn main() {
             .flag(format!("--sysroot={sysroot}"))
             .include(format!("{sysroot}/boot/system/develop/headers"))
             .include(format!("{sysroot}/boot/system/develop/headers/os"))
+            .include(format!("{sysroot}/boot/system/develop/headers/os/app"))
             .include(format!("{sysroot}/boot/system/develop/headers/os/interface"))
+            .include(format!("{sysroot}/boot/system/develop/headers/os/storage"))
             .include(format!("{sysroot}/boot/system/develop/headers/os/support"))
             .compile("renku_capture_bridge");
         println!("cargo:rustc-link-lib=be");
