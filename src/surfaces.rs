@@ -11,7 +11,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, RenderImage,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, RenderImage,
     SharedString, StatefulInteractiveElement, Styled, Task, Window, WindowBounds, WindowKind,
     WindowOptions, div, img, point, px, rgb, rgba, size,
 };
@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CORNER_THUMB_TTL: Duration = Duration::from_secs(5);
+const CORNER_THUMB_TTL: Duration = Duration::from_secs(30);
 const RECORD_FPS: u32 = 10;
 
 const MAX_GPU_IMAGE_DIM: u32 = 1536;
@@ -111,7 +111,7 @@ impl CornerThumbView {
             ))),
             titlebar: None,
             kind: WindowKind::PopUp,
-            focus: false,
+            focus: true,
             show: true,
             ..Default::default()
         };
@@ -150,6 +150,7 @@ impl CornerThumbView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
         let dismiss_task = cx.spawn_in(window, async move |this, cx| {
             let mut elapsed = Duration::ZERO;
             let step = Duration::from_millis(250);
@@ -268,10 +269,14 @@ impl Render for CornerThumbView {
                     .overflow_hidden()
                     .bg(rgb(0x111419))
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        open_captured_file(&this.saved_path);
-                        this.dismiss_and_quit(window, cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            open_captured_file(&this.saved_path);
+                            this.dismiss_and_quit(window, cx);
+                        }),
+                    )
                     .when_some(self.thumbnail.clone(), |el, thumb| {
                         el.child(img(thumb).w_full().h_full())
                     })
@@ -314,13 +319,17 @@ impl Render for CornerThumbView {
                                     .text_size(px(11.0))
                                     .text_color(text)
                                     .child(copy_label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            this.saved_path.display().to_string(),
-                                        ));
-                                        this.copied = true;
-                                        cx.notify();
-                                    })),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                this.saved_path.display().to_string(),
+                                            ));
+                                            this.copied = true;
+                                            cx.notify();
+                                        }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -334,10 +343,14 @@ impl Render for CornerThumbView {
                                     .text_size(px(11.0))
                                     .text_color(rgb(0xe05252))
                                     .child(trash_label)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let _ = move_to_trash(&this.saved_path);
-                                        this.dismiss_and_quit(window, cx);
-                                    })),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            let _ = move_to_trash(&this.saved_path);
+                                            this.dismiss_and_quit(window, cx);
+                                        }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -353,9 +366,13 @@ impl Render for CornerThumbView {
                                     .text_size(px(11.0))
                                     .text_color(sub)
                                     .child("×")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_and_quit(window, cx);
-                                    })),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.dismiss_and_quit(window, cx);
+                                        }),
+                                    ),
                             ),
                     ),
             )
