@@ -261,6 +261,8 @@ fn render_hud_bar_strip(
         rgb(theme.control_highlight)
     };
 
+    let fs = theme.plain_font_size.clamp(10.0, 24.0);
+    let scale = (fs / 12.0).max(1.0);
     let mode_btn = move |id: &'static str,
                          target: CaptureMode,
                          short_label: &'static str,
@@ -268,13 +270,13 @@ fn render_hud_bar_strip(
         let selected = mode == target;
         div()
             .id(id)
-            .px(px(9.0))
-            .py(px(7.0))
+            .px(px((9.0 * scale).round()))
+            .py(px((7.0 * scale).round()))
             .rounded(px(8.0))
             .bg(if selected { active_bg } else { rgba(0x00000000) })
             .hover(move |s| s.bg(if selected { active_bg } else { hover_bg }))
             .cursor_pointer()
-            .text_size(px(11.5))
+            .text_size(px((11.5 * scale).round()))
             .text_color(text)
             .child(catalog.tr(short_label).to_string())
             .on_click(move |_, window, cx| cb(target, window, cx))
@@ -290,7 +292,7 @@ fn render_hud_bar_strip(
     };
 
     div()
-        .h(px(56.0))
+        .h(px((56.0 * scale).round()))
         .px(px(10.0))
         .rounded(px(14.0))
         .bg(surface)
@@ -344,7 +346,7 @@ fn render_hud_bar_strip(
                 })
                 .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
-                .text_size(px(11.5))
+                .text_size(px((11.5 * scale).round()))
                 .text_color(text)
                 .child(catalog.tr("Options").to_string())
                 .on_click(move |_, window, cx| on_options(window, cx)),
@@ -353,12 +355,12 @@ fn render_hud_bar_strip(
             div()
                 .id("hud-primary-action")
                 .ml(px(2.0))
-                .px(px(14.0))
-                .py(px(7.0))
+                .px(px((14.0 * scale).round()))
+                .py(px((7.0 * scale).round()))
                 .rounded(px(8.0))
                 .bg(accent)
                 .cursor_pointer()
-                .text_size(px(12.0))
+                .text_size(px(fs))
                 .text_color(rgb(0xffffff))
                 .child(primary_label)
                 .on_click(move |_, window, cx| on_trigger(window, cx)),
@@ -367,15 +369,15 @@ fn render_hud_bar_strip(
             div()
                 .id("hud-close-btn")
                 .ml(px(2.0))
-                .w(px(26.0))
-                .h(px(26.0))
+                .w(px((26.0 * scale).round()))
+                .h(px((26.0 * scale).round()))
                 .rounded(px(99.0))
                 .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(13.0))
+                .text_size(px((13.0 * scale).round()))
                 .text_color(text)
                 .child("×")
                 .on_click(move |_, window, cx| on_close(window, cx)),
@@ -1364,7 +1366,7 @@ impl Render for OverlayView {
                             .bg(rgba(0x14181ee6))
                             .border_1()
                             .border_color(rgba(0xffffff28))
-                            .text_size(px(11.0))
+                            .text_size(px((self.theme.plain_font_size * 0.92).round().max(11.0)))
                             .text_color(rgb(0xffffff))
                             .child(dim_badge),
                     )
@@ -1402,7 +1404,7 @@ impl Render for OverlayView {
                             .bg(rgba(0x14181eee))
                             .border_1()
                             .border_color(rgba(0xffffff28))
-                            .text_size(px(12.0))
+                            .text_size(px(self.theme.plain_font_size))
                             .text_color(rgb(0xffffff))
                             .child(label),
                     )
@@ -1410,13 +1412,15 @@ impl Render for OverlayView {
             )
             // 5. Centered countdown badge when Timer > 0
             .when_some(self.countdown_remaining, |el, sec| {
+                let cd_scale = (self.theme.plain_font_size / 12.0).max(1.0);
+                let cd_dim = (96.0 * cd_scale).round();
                 el.child(
                     div()
                         .absolute()
-                        .left(px(sw * 0.5 - 48.0))
-                        .top(px(sh * 0.5 - 48.0))
-                        .w(px(96.0))
-                        .h(px(96.0))
+                        .left(px(sw * 0.5 - cd_dim * 0.5))
+                        .top(px(sh * 0.5 - cd_dim * 0.5))
+                        .w(px(cd_dim))
+                        .h(px(cd_dim))
                         .rounded(px(99.0))
                         .bg(rgba(0x14181ee8))
                         .border_2()
@@ -1424,7 +1428,7 @@ impl Render for OverlayView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(40.0))
+                        .text_size(px((40.0 * cd_scale).round()))
                         .text_color(rgb(0xffffff))
                         .child(sec.to_string()),
                 )

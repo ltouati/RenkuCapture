@@ -284,7 +284,7 @@ impl Render for CornerThumbView {
                         el.flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(self.theme.plain_font_size))
                             .text_color(rgb(0xdbe2ee))
                             .child(subtitle.clone())
                     }),
@@ -297,7 +297,7 @@ impl Render for CornerThumbView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px((self.theme.plain_font_size * 0.88).round().max(10.5)))
                             .text_color(sub)
                             .truncate()
                             .child(subtitle),
@@ -316,7 +316,7 @@ impl Render for CornerThumbView {
                                     .bg(btn_bg)
                                     .hover(|s| s.bg(btn_hover))
                                     .cursor_pointer()
-                                    .text_size(px(11.0))
+                                    .text_size(px((self.theme.plain_font_size * 0.92).round().max(11.0)))
                                     .text_color(text)
                                     .child(copy_label)
                                     .on_mouse_down(
@@ -340,7 +340,7 @@ impl Render for CornerThumbView {
                                     .bg(btn_bg)
                                     .hover(|s| s.bg(rgba(0xd9302533)))
                                     .cursor_pointer()
-                                    .text_size(px(11.0))
+                                    .text_size(px((self.theme.plain_font_size * 0.92).round().max(11.0)))
                                     .text_color(rgb(0xe05252))
                                     .child(trash_label)
                                     .on_mouse_down(
@@ -363,7 +363,7 @@ impl Render for CornerThumbView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px((self.theme.plain_font_size * 0.92).round().max(11.0)))
                                     .text_color(sub)
                                     .child("×")
                                     .on_mouse_down(
@@ -644,7 +644,7 @@ impl Render for RecordingPillView {
                     .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(dot_color))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px((self.theme.plain_font_size * 1.04).round().max(12.5)))
                             .text_color(text)
                             .child(timer_text),
                     ),
@@ -658,7 +658,7 @@ impl Render for RecordingPillView {
                     .bg(rgb(0xd93025))
                     .hover(|s| s.bg(rgb(0xef4444)))
                     .cursor_pointer()
-                    .text_size(px(11.5))
+                    .text_size(px((self.theme.plain_font_size * 0.96).round().max(11.5)))
                     .text_color(rgb(0xffffff))
                     .child(self.catalog.tr("Stop").to_string())
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -724,6 +724,10 @@ pub fn render_options_card(
         format!("{}…", settings.save_dir_label())
     };
 
+    let fs = theme.plain_font_size.clamp(10.0, 24.0);
+    let scale = (fs / 12.0).max(1.0);
+    let header_fs = (fs * 0.88).round().max(10.5);
+
     let row = move |id: &'static str,
                     checked: bool,
                     label: String,
@@ -731,15 +735,15 @@ pub fn render_options_card(
                     cb: OptionsCallback| {
         div()
             .id(id)
-            .px(px(10.0))
-            .py(px(5.0))
+            .px(px((10.0 * scale).round()))
+            .py(px((5.0 * scale).round()))
             .rounded(px(6.0))
             .hover(move |s| s.bg(hover_bg))
             .cursor_pointer()
             .flex()
             .items_center()
             .gap(px(8.0))
-            .text_size(px(12.0))
+            .text_size(px(fs))
             .text_color(text)
             .child(
                 div()
@@ -759,7 +763,7 @@ pub fn render_options_card(
     let cb: OptionsCallback = Arc::new(on_action);
 
     div()
-        .w(px(256.0))
+        .w(px((256.0 * scale).round()))
         .p(px(8.0))
         .rounded(px(12.0))
         .bg(surface)
@@ -772,7 +776,7 @@ pub fn render_options_card(
             div()
                 .px(px(10.0))
                 .py(px(2.0))
-                .text_size(px(10.5))
+                .text_size(px(header_fs))
                 .text_color(muted)
                 .child(catalog.tr("Save to").to_string()),
         )
@@ -795,7 +799,7 @@ pub fn render_options_card(
             div()
                 .px(px(10.0))
                 .py(px(2.0))
-                .text_size(px(10.5))
+                .text_size(px(header_fs))
                 .text_color(muted)
                 .child(catalog.tr("Timer").to_string()),
         )
@@ -825,7 +829,7 @@ pub fn render_options_card(
             div()
                 .px(px(10.0))
                 .py(px(2.0))
-                .text_size(px(10.5))
+                .text_size(px(header_fs))
                 .text_color(muted)
                 .child(catalog.tr("Options").to_string()),
         )
