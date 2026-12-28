@@ -259,8 +259,10 @@ impl CaptureView {
             "escape" => {
                 if self.recording {
                     self.stop_recording();
-                } else {
+                } else if self.options_open {
                     self.options_open = false;
+                } else {
+                    cx.quit();
                 }
                 cx.notify();
             }
@@ -491,7 +493,7 @@ impl Render for CaptureView {
                             .combined(Transition::opacity_from(0.5)),
                     )
             }))
-            // Animated Corner Preview Toast after capture
+            // Animated Corner Preview Toast after capture with quick actions
             .children(self.last_saved_path.clone().map(|saved| {
                 let fname = saved
                     .file_name()
@@ -501,11 +503,13 @@ impl Render for CaptureView {
                     .last_saved_dims
                     .map(|(w, h)| format!("{w} × {h}"))
                     .unwrap_or_default();
+                let saved_for_copy = saved.display().to_string();
+                let saved_for_open = saved.clone();
                 div()
                     .absolute()
                     .bottom(px(18.0))
                     .right(px(28.0))
-                    .w(px(230.0))
+                    .w(px(250.0))
                     .p(px(10.0))
                     .rounded(px(10.0))
                     .bg(rgb(pal.hud_bg))
@@ -524,7 +528,56 @@ impl Render for CaptureView {
                         div()
                             .text_xs()
                             .text_color(rgb(pal.muted))
-                            .child(format!("Saved to Desktop  •  {dims}")),
+                            .child(format!("Saved  •  {dims}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("toast-copy-path")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(pal.surface))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            saved_for_copy.clone(),
+                                        ));
+                                        this.set_toast("Copied file path");
+                                        cx.notify();
+                                    }))
+                                    .child("Copy Path"),
+                            )
+                            .child(
+                                div()
+                                    .id("toast-open-preview")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(pal.accent))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let preview = std::path::Path::new("/boot/system/apps/Preview");
+                                        if preview.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                                            let _ = std::process::Command::new(preview)
+                                                .arg(&saved_for_open)
+                                                .spawn();
+                                        } else {
+                                            this.set_toast("Preview app not installed");
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Open in Preview"),
+                            ),
                     )
                     .animated("corner-toast", Motion::snappy())
                     .transition(
@@ -684,11 +737,13 @@ impl Render for CaptureView {
                     }),
             );
 
-        let status_text = self
-            .toast
-            .as_ref()
-            .map(|(s, _)| s.clone())
-            .unwrap_or_else(|| "Shortcut: Ctrl+Shift+5  •  Enter to Capture  •  Esc to Cancel".into());
+        let status_toast = self.toast.as_ref().map(|(s, _)| {
+            div()
+                .mt(px(8.0))
+                .text_xs()
+                .text_color(rgb(pal.muted))
+                .child(s.clone())
+        });
 
         div()
             .size_full()
@@ -703,12 +758,6 @@ impl Render for CaptureView {
             .child(stage)
             .children(options_popover)
             .child(hud)
-            .child(
-                div()
-                    .mt(px(8.0))
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(status_text),
-            )
+            .children(status_toast)
     }
 }
