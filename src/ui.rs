@@ -32,7 +32,7 @@ use renku_capture::capture::{
 use renku_capture::hud_layout::{
     DesktopMetrics, compute_hud_bar_rect, compute_options_popover_rect,
     floating_hud_window_flags, fullscreen_overlay_window_flags, logical_to_physical_rect,
-    physical_to_logical_rect,
+    physical_to_logical_rect, ui_scale_for_font,
 };
 use renku_capture::i18n::Catalog;
 use renku_capture::platform::{
@@ -107,7 +107,7 @@ fn open_hud_bar_window(
     close_after: Option<AnyWindowHandle>,
     cx: &mut App,
 ) {
-    let hud = compute_hud_bar_rect(metrics);
+    let hud = compute_hud_bar_rect(metrics, ui_scale_for_font(theme.plain_font_size));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(hud.x), px(hud.y)),
@@ -262,7 +262,8 @@ fn render_hud_bar_strip(
     };
 
     let fs = theme.plain_font_size.clamp(10.0, 24.0);
-    let scale = (fs / 12.0).max(1.0);
+    let scale = ui_scale_for_font(fs);
+    let btn_fs = (11.2 * scale).round();
     let mode_btn = move |id: &'static str,
                          target: CaptureMode,
                          short_label: &'static str,
@@ -270,14 +271,16 @@ fn render_hud_bar_strip(
         let selected = mode == target;
         div()
             .id(id)
-            .px(px((9.0 * scale).round()))
-            .py(px((7.0 * scale).round()))
-            .rounded(px(8.0))
+            .flex_shrink_0()
+            .px(px((8.0 * scale).round()))
+            .py(px((6.0 * scale).round()))
+            .rounded(px((8.0 * scale).round()))
             .bg(if selected { active_bg } else { rgba(0x00000000) })
             .hover(move |s| s.bg(if selected { active_bg } else { hover_bg }))
             .cursor_pointer()
-            .text_size(px((11.5 * scale).round()))
+            .text_size(px(btn_fs))
             .text_color(text)
+            .whitespace_nowrap()
             .child(catalog.tr(short_label).to_string())
             .on_click(move |_, window, cx| cb(target, window, cx))
     };
@@ -292,15 +295,17 @@ fn render_hud_bar_strip(
     };
 
     div()
-        .h(px((56.0 * scale).round()))
-        .px(px(10.0))
-        .rounded(px(14.0))
+        .w_full()
+        .h_full()
+        .px(px((10.0 * scale).round()))
+        .rounded(px((14.0 * scale).round()))
         .bg(surface)
         .border_1()
         .border_color(border)
         .flex()
         .items_center()
-        .gap(px(4.0))
+        .justify_between()
+        .gap(px((4.0 * scale).round()))
         .child(mode_btn(
             "hud-mode-screen",
             CaptureMode::FullScreen,
@@ -319,7 +324,13 @@ fn render_hud_bar_strip(
             "Selection",
             mode_cb.clone(),
         ))
-        .child(div().mx(px(3.0)).w(px(1.0)).h(px(26.0)).bg(sep))
+        .child(
+            div()
+                .mx(px((2.0 * scale).round()))
+                .w(px(1.0))
+                .h(px((26.0 * scale).round()))
+                .bg(sep),
+        )
         .child(mode_btn(
             "hud-mode-rec-screen",
             CaptureMode::RecordFullScreen,
@@ -332,13 +343,20 @@ fn render_hud_bar_strip(
             "Record Portion",
             mode_cb,
         ))
-        .child(div().mx(px(3.0)).w(px(1.0)).h(px(26.0)).bg(sep))
+        .child(
+            div()
+                .mx(px((2.0 * scale).round()))
+                .w(px(1.0))
+                .h(px((26.0 * scale).round()))
+                .bg(sep),
+        )
         .child(
             div()
                 .id("hud-options-btn")
-                .px(px(9.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
+                .flex_shrink_0()
+                .px(px((9.0 * scale).round()))
+                .py(px((6.0 * scale).round()))
+                .rounded(px((8.0 * scale).round()))
                 .bg(if options_open {
                     active_bg
                 } else {
@@ -346,29 +364,33 @@ fn render_hud_bar_strip(
                 })
                 .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
-                .text_size(px((11.5 * scale).round()))
+                .text_size(px(btn_fs))
                 .text_color(text)
+                .whitespace_nowrap()
                 .child(catalog.tr("Options").to_string())
                 .on_click(move |_, window, cx| on_options(window, cx)),
         )
         .child(
             div()
                 .id("hud-primary-action")
-                .ml(px(2.0))
-                .px(px((14.0 * scale).round()))
-                .py(px((7.0 * scale).round()))
-                .rounded(px(8.0))
+                .flex_shrink_0()
+                .ml(px((2.0 * scale).round()))
+                .px(px((12.0 * scale).round()))
+                .py(px((6.0 * scale).round()))
+                .rounded(px((8.0 * scale).round()))
                 .bg(accent)
                 .cursor_pointer()
-                .text_size(px(fs))
+                .text_size(px((11.5 * scale).round()))
                 .text_color(rgb(0xffffff))
+                .whitespace_nowrap()
                 .child(primary_label)
                 .on_click(move |_, window, cx| on_trigger(window, cx)),
         )
         .child(
             div()
                 .id("hud-close-btn")
-                .ml(px(2.0))
+                .flex_shrink_0()
+                .ml(px((2.0 * scale).round()))
                 .w(px((26.0 * scale).round()))
                 .h(px((26.0 * scale).round()))
                 .rounded(px(99.0))
@@ -576,8 +598,9 @@ impl HudBarView {
             cx.notify();
             return;
         }
-        let hud = compute_hud_bar_rect(self.metrics);
-        let pop = compute_options_popover_rect(self.metrics, hud);
+        let ui_scale = ui_scale_for_font(self.theme.plain_font_size);
+        let hud = compute_hud_bar_rect(self.metrics, ui_scale);
+        let pop = compute_options_popover_rect(self.metrics, hud, ui_scale);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(pop.x), px(pop.y)),
@@ -829,6 +852,8 @@ impl Render for StandaloneOptionsView {
         let this_weak = cx.entity().downgrade();
         div()
             .id("standalone-options-root")
+            .w_full()
+            .h_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
@@ -1134,8 +1159,9 @@ impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sw = self.metrics.screen_width;
         let sh = self.metrics.screen_height;
-        let hud = compute_hud_bar_rect(self.metrics);
-        let pop = compute_options_popover_rect(self.metrics, hud);
+        let ui_scale = ui_scale_for_font(self.theme.plain_font_size);
+        let hud = compute_hud_bar_rect(self.metrics, ui_scale);
+        let pop = compute_options_popover_rect(self.metrics, hud, ui_scale);
 
         // Active cutout rectangle in logical coordinates.
         let cutout: Option<CaptureRect> = match self.mode {
@@ -1440,6 +1466,8 @@ impl Render for OverlayView {
                         .absolute()
                         .left(px(pop.x))
                         .top(px(pop.y))
+                        .w(px(pop.width))
+                        .h(px(pop.height))
                         .child(render_options_card(
                             &self.theme,
                             &self.catalog,

@@ -3,3 +3,21 @@ Options	Capture		オプション
 Capture	Capture		キャプチャ
 Record	Capture		録画
 Stop	Capture		停止
+Entire Screen	Capture		画面全体
+Window	Capture		ウィンドウ
+Selection	Capture		選択範囲
+Record Screen	Capture		画面を録画
+Record Portion	Capture		範囲を録画
+Save to	Capture		保存先
+Desktop	Capture		デスクトップ
+Other Location…	Capture		その他の場所…
+Timer	Capture		タイマー
+None	Capture		なし
+5 Seconds	Capture		5秒
+10 Seconds	Capture		10秒
+Show Mouse Pointer	Capture		マウスポインタを表示
+Remember Last Selection	Capture		前回の選択範囲を記憶
+Copy to Clipboard	Capture		クリップボードにコピー
+Copy	Capture		コピー
+Copied!	Capture		コピー済み
+Trash	Capture		ゴミ箱

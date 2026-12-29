@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Floating auxiliary surfaces for Capture:
-//! - 5-second floating bottom-right corner thumbnail (`CornerThumbView`)
+//! - 30-second floating bottom-right corner thumbnail (`CornerThumbView`)
 //! - Compact top-right recording status pill (`RecordingPillView`)
 //! - Shared Options panel & HUD bar styling helpers
 
@@ -20,7 +20,7 @@ use image::{ImageBuffer, Rgba};
 use renku_capture::capture::{CaptureRect, CapturedImage, TimerDelay, VideoRecorder};
 use renku_capture::hud_layout::{
     DesktopMetrics, compute_corner_thumbnail_rect, compute_recording_pill_rect,
-    floating_hud_window_flags,
+    floating_hud_window_flags, ui_scale_for_font,
 };
 use renku_capture::i18n::Catalog;
 use renku_capture::platform::{
@@ -37,6 +37,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CORNER_THUMB_TTL: Duration = Duration::from_secs(30);
 const RECORD_FPS: u32 = 10;
+
+/// Wall-clock auto-dismiss accumulator that pauses cleanly while hovered
+/// without drifting across discrete timer wakes.
+#[derive(Debug, Clone, Copy)]
+struct AutoDismissTracker {
+    ttl: Duration,
+    elapsed: Duration,
+}
+
+impl AutoDismissTracker {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn advance(&mut self, delta: Duration, hovered: bool) -> bool {
+        if !hovered {
+            self.elapsed = self.elapsed.saturating_add(delta);
+        }
+        self.elapsed >= self.ttl
+    }
+}
 
 const MAX_GPU_IMAGE_DIM: u32 = 1536;
 
@@ -103,7 +127,7 @@ impl CornerThumbView {
         close_after: Option<AnyWindowHandle>,
         cx: &mut App,
     ) {
-        let rect = compute_corner_thumbnail_rect(metrics);
+        let rect = compute_corner_thumbnail_rect(metrics, ui_scale_for_font(theme.plain_font_size));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(rect.x), px(rect.y)),
@@ -152,22 +176,23 @@ impl CornerThumbView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let dismiss_task = cx.spawn_in(window, async move |this, cx| {
-            let mut elapsed = Duration::ZERO;
+            let mut tracker = AutoDismissTracker::new(CORNER_THUMB_TTL);
             let step = Duration::from_millis(250);
-            while elapsed < CORNER_THUMB_TTL {
+            let mut last_tick = Instant::now();
+            loop {
                 cx.background_executor().timer(step).await;
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(last_tick);
+                last_tick = now;
                 let still_hovered = this
                     .read_with(cx, |view, _| view.hovered)
                     .unwrap_or(false);
-                if !still_hovered {
-                    elapsed += step;
+                if tracker.advance(dt, still_hovered) {
+                    break;
                 }
             }
             let _ = this.update_in(cx, |view, window, cx| {
-                if let Some(img_ref) = view.thumbnail.take() {
-                    let _ = window.drop_image(img_ref);
-                }
-                cx.quit();
+                view.dismiss_and_quit(window, cx);
             });
         });
         Self {
@@ -188,6 +213,7 @@ impl CornerThumbView {
         if let Some(img_ref) = self.thumbnail.take() {
             let _ = window.drop_image(img_ref);
         }
+        window.remove_window();
         cx.quit();
     }
 }
@@ -239,6 +265,9 @@ impl Render for CornerThumbView {
             format!("{} × {}", self.dims.0, self.dims.1).into()
         };
 
+        let scale = ui_scale_for_font(self.theme.plain_font_size);
+        let pad = (8.0 * scale).round();
+        let gap = (6.0 * scale).round();
         div()
             .id("corner-thumb-root")
             .track_focus(&self.focus_handle)
@@ -252,20 +281,20 @@ impl Render for CornerThumbView {
             }))
             .w_full()
             .h_full()
-            .p(px(8.0))
-            .rounded(px(12.0))
+            .p(px(pad))
+            .rounded(px((12.0 * scale).round()))
             .bg(surface)
             .border_1()
             .border_color(border)
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(gap))
             .child(
                 div()
                     .id("corner-thumb-preview")
                     .flex_1()
                     .w_full()
-                    .rounded(px(8.0))
+                    .rounded(px((8.0 * scale).round()))
                     .overflow_hidden()
                     .bg(rgb(0x111419))
                     .cursor_pointer()
@@ -294,30 +323,33 @@ impl Render for CornerThumbView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(gap))
                     .child(
                         div()
-                            .text_size(px((self.theme.plain_font_size * 0.88).round().max(10.5)))
+                            .text_size(px((self.theme.plain_font_size * 0.85).round().max(10.5)))
                             .text_color(sub)
+                            .whitespace_nowrap()
                             .truncate()
                             .child(subtitle),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px((4.0 * scale).round()))
                             .child(
                                 div()
                                     .id("thumb-copy-btn")
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
+                                    .px(px((8.0 * scale).round()))
+                                    .py(px((3.0 * scale).round()))
+                                    .rounded(px((6.0 * scale).round()))
                                     .bg(btn_bg)
                                     .hover(|s| s.bg(btn_hover))
                                     .cursor_pointer()
-                                    .text_size(px((self.theme.plain_font_size * 0.92).round().max(11.0)))
+                                    .text_size(px((self.theme.plain_font_size * 0.88).round().max(11.0)))
                                     .text_color(text)
+                                    .whitespace_nowrap()
                                     .child(copy_label)
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -334,14 +366,15 @@ impl Render for CornerThumbView {
                             .child(
                                 div()
                                     .id("thumb-trash-btn")
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
+                                    .px(px((8.0 * scale).round()))
+                                    .py(px((3.0 * scale).round()))
+                                    .rounded(px((6.0 * scale).round()))
                                     .bg(btn_bg)
                                     .hover(|s| s.bg(rgba(0xd9302533)))
                                     .cursor_pointer()
-                                    .text_size(px((self.theme.plain_font_size * 0.92).round().max(11.0)))
+                                    .text_size(px((self.theme.plain_font_size * 0.88).round().max(11.0)))
                                     .text_color(rgb(0xe05252))
+                                    .whitespace_nowrap()
                                     .child(trash_label)
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -355,8 +388,8 @@ impl Render for CornerThumbView {
                             .child(
                                 div()
                                     .id("thumb-dismiss-btn")
-                                    .w(px(20.0))
-                                    .h(px(20.0))
+                                    .w(px((22.0 * scale).round()))
+                                    .h(px((22.0 * scale).round()))
                                     .rounded(px(99.0))
                                     .hover(|s| s.bg(btn_hover))
                                     .cursor_pointer()
@@ -408,7 +441,8 @@ impl RecordingPillView {
         close_after: Option<AnyWindowHandle>,
         cx: &mut App,
     ) {
-        let pill_rect = compute_recording_pill_rect(metrics);
+        let pill_rect =
+            compute_recording_pill_rect(metrics, ui_scale_for_font(theme.plain_font_size));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(pill_rect.x), px(pill_rect.y)),
@@ -725,8 +759,11 @@ pub fn render_options_card(
     };
 
     let fs = theme.plain_font_size.clamp(10.0, 24.0);
-    let scale = (fs / 12.0).max(1.0);
-    let header_fs = (fs * 0.88).round().max(10.5);
+    let scale = ui_scale_for_font(fs);
+    let header_fs = (fs * 0.85).round().max(10.5);
+    let row_fs = (fs * 0.94).round().max(11.0);
+    let dot_box = (12.0 * scale).round();
+    let dot_sz = (7.0 * scale).round();
 
     let row = move |id: &'static str,
                     checked: bool,
@@ -737,23 +774,25 @@ pub fn render_options_card(
             .id(id)
             .px(px((10.0 * scale).round()))
             .py(px((5.0 * scale).round()))
-            .rounded(px(6.0))
+            .rounded(px((6.0 * scale).round()))
             .hover(move |s| s.bg(hover_bg))
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .text_size(px(fs))
+            .gap(px((8.0 * scale).round()))
+            .text_size(px(row_fs))
             .text_color(text)
+            .whitespace_nowrap()
             .child(
                 div()
-                    .w(px(12.0))
-                    .h(px(12.0))
+                    .w(px(dot_box))
+                    .h(px(dot_box))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(checked, |el| {
-                        el.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(accent))
+                        el.child(div().w(px(dot_sz)).h(px(dot_sz)).rounded(px(99.0)).bg(accent))
                     }),
             )
             .child(label)
@@ -763,19 +802,20 @@ pub fn render_options_card(
     let cb: OptionsCallback = Arc::new(on_action);
 
     div()
-        .w(px((256.0 * scale).round()))
-        .p(px(8.0))
-        .rounded(px(12.0))
+        .w_full()
+        .h_full()
+        .p(px((8.0 * scale).round()))
+        .rounded(px((12.0 * scale).round()))
         .bg(surface)
         .border_1()
         .border_color(border)
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px((2.0 * scale).round()))
         .child(
             div()
-                .px(px(10.0))
-                .py(px(2.0))
+                .px(px((10.0 * scale).round()))
+                .py(px((2.0 * scale).round()))
                 .text_size(px(header_fs))
                 .text_color(muted)
                 .child(catalog.tr("Save to").to_string()),
@@ -794,11 +834,11 @@ pub fn render_options_card(
             OptionsAction::ChooseFolder,
             cb.clone(),
         ))
-        .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(sep))
+        .child(div().my(px((4.0 * scale).round())).h(px(1.0)).w_full().bg(sep))
         .child(
             div()
-                .px(px(10.0))
-                .py(px(2.0))
+                .px(px((10.0 * scale).round()))
+                .py(px((2.0 * scale).round()))
                 .text_size(px(header_fs))
                 .text_color(muted)
                 .child(catalog.tr("Timer").to_string()),
@@ -824,11 +864,11 @@ pub fn render_options_card(
             OptionsAction::SetTimer(TimerDelay::TenSec),
             cb.clone(),
         ))
-        .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(sep))
+        .child(div().my(px((4.0 * scale).round())).h(px(1.0)).w_full().bg(sep))
         .child(
             div()
-                .px(px(10.0))
-                .py(px(2.0))
+                .px(px((10.0 * scale).round()))
+                .py(px((2.0 * scale).round()))
                 .text_size(px(header_fs))
                 .text_color(muted)
                 .child(catalog.tr("Options").to_string()),
@@ -860,4 +900,20 @@ pub fn render_options_card(
             Motion::ease_out(ms(160)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_dismiss_tracker_pauses_while_hovered_and_fires_at_exact_ttl() {
+        let mut tracker = AutoDismissTracker::new(Duration::from_secs(30));
+        assert!(!tracker.advance(Duration::from_secs(10), false));
+        // Hovering pauses the countdown indefinitely.
+        assert!(!tracker.advance(Duration::from_secs(60), true));
+        // Unhovering resumes from 10s elapsed.
+        assert!(!tracker.advance(Duration::from_secs(19), false));
+        assert!(tracker.advance(Duration::from_secs(1), false));
+    }
 }

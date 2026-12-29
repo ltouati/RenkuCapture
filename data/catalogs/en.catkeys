@@ -3,3 +3,21 @@ Options	Capture		Options
 Capture	Capture		Capture
 Record	Capture		Record
 Stop	Capture		Stop
+Entire Screen	Capture		Entire Screen
+Window	Capture		Window
+Selection	Capture		Selection
+Record Screen	Capture		Record Screen
+Record Portion	Capture		Record Portion
+Save to	Capture		Save to
+Desktop	Capture		Desktop
+Other Location…	Capture		Other Location…
+Timer	Capture		Timer
+None	Capture		None
+5 Seconds	Capture		5 Seconds
+10 Seconds	Capture		10 Seconds
+Show Mouse Pointer	Capture		Show Mouse Pointer
+Remember Last Selection	Capture		Remember Last Selection
+Copy to Clipboard	Capture		Copy to Clipboard
+Copy	Capture		Copy
+Copied!	Capture		Copied!
+Trash	Capture		Trash

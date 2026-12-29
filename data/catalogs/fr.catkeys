@@ -3,3 +3,21 @@ Options	Capture		Options
 Capture	Capture		Capturer
 Record	Capture		Enregistrer
 Stop	Capture		Arrêter
+Entire Screen	Capture		Écran entier
+Window	Capture		Fenêtre
+Selection	Capture		Sélection
+Record Screen	Capture		Filmer l'écran
+Record Portion	Capture		Filmer une zone
+Save to	Capture		Enregistrer dans
+Desktop	Capture		Bureau
+Other Location…	Capture		Autre emplacement…
+Timer	Capture		Minuteur
+None	Capture		Aucun
+5 Seconds	Capture		5 secondes
+10 Seconds	Capture		10 secondes
+Show Mouse Pointer	Capture		Afficher le pointeur
+Remember Last Selection	Capture		Mémoriser la sélection
+Copy to Clipboard	Capture		Copier dans le presse-papiers
+Copy	Capture		Copier
+Copied!	Capture		Copié !
+Trash	Capture		Corbeille

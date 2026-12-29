@@ -2,25 +2,43 @@
 // SPDX-License-Identifier: MIT
 
 //! Pure Deskbar-aware geometry solver for Capture floating surfaces
-//! (bottom-center HUD bar, Options popover, 5s corner thumbnail, and
+//! (bottom-center HUD bar, Options popover, 30s corner thumbnail, and
 //! compact top-right recording pill).
 
 #![forbid(unsafe_code)]
 
 use crate::capture::CaptureRect;
 
-pub const HUD_BAR_WIDTH: f32 = 676.0;
+pub const HUD_BAR_WIDTH: f32 = 760.0;
 pub const HUD_BAR_HEIGHT: f32 = 56.0;
-pub const OPTIONS_POPOVER_WIDTH: f32 = 256.0;
-pub const OPTIONS_POPOVER_HEIGHT: f32 = 352.0;
-pub const CORNER_THUMB_WIDTH: f32 = 228.0;
-pub const CORNER_THUMB_HEIGHT: f32 = 166.0;
-pub const RECORDING_PILL_WIDTH: f32 = 168.0;
-pub const RECORDING_PILL_HEIGHT: f32 = 38.0;
+pub const OPTIONS_POPOVER_WIDTH: f32 = 272.0;
+pub const OPTIONS_POPOVER_HEIGHT: f32 = 368.0;
+pub const CORNER_THUMB_WIDTH: f32 = 264.0;
+pub const CORNER_THUMB_HEIGHT: f32 = 186.0;
+pub const RECORDING_PILL_WIDTH: f32 = 184.0;
+pub const RECORDING_PILL_HEIGHT: f32 = 40.0;
 
 const EDGE_MARGIN: f32 = 16.0;
 const HUD_BOTTOM_MARGIN: f32 = 28.0;
 const POPOVER_GAP: f32 = 10.0;
+
+/// Single source of truth for scaling Capture's floating HUD surfaces from the
+/// live Haiku system plain font size (`12px` = `1.0x`, `18px` = `1.5x`).
+pub fn ui_scale_for_font(plain_font_size: f32) -> f32 {
+    if plain_font_size.is_finite() {
+        (plain_font_size / 12.0).clamp(1.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
+fn clamp_ui_scale(ui_scale: f32) -> f32 {
+    if ui_scale.is_finite() {
+        ui_scale.clamp(1.0, 2.0)
+    } else {
+        1.0
+    }
+}
 
 /// Mirrors Haiku's `enum deskbar_location` in `Deskbar.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +121,13 @@ pub struct LogicalRect {
     pub height: f32,
 }
 
-/// Bottom-center floating HUD bar, positioned cleanly above a Bottom Deskbar.
-pub fn compute_hud_bar_rect(m: DesktopMetrics) -> LogicalRect {
-    let w = HUD_BAR_WIDTH.min((m.screen_width - EDGE_MARGIN * 2.0).max(480.0));
-    let h = HUD_BAR_HEIGHT;
+/// Bottom-center floating HUD bar, scaled for the live font size and positioned
+/// cleanly above a Bottom Deskbar.
+pub fn compute_hud_bar_rect(m: DesktopMetrics, ui_scale: f32) -> LogicalRect {
+    let s = clamp_ui_scale(ui_scale);
+    let max_w = (m.screen_width - EDGE_MARGIN * 2.0).max(480.0);
+    let w = (HUD_BAR_WIDTH * s).min(max_w);
+    let h = (HUD_BAR_HEIGHT * s).min((m.screen_height - EDGE_MARGIN * 2.0).max(48.0));
     let x = ((m.screen_width - w) * 0.5).max(EDGE_MARGIN);
     let bottom_limit = match m.deskbar_edge {
         DeskbarEdge::Bottom => m.deskbar_top - 14.0,
@@ -122,10 +143,15 @@ pub fn compute_hud_bar_rect(m: DesktopMetrics) -> LogicalRect {
 }
 
 /// Floating Options popover anchored directly above the right side of the HUD bar.
-pub fn compute_options_popover_rect(m: DesktopMetrics, hud: LogicalRect) -> LogicalRect {
-    let w = OPTIONS_POPOVER_WIDTH.min((m.screen_width - EDGE_MARGIN * 2.0).max(220.0));
-    let h = OPTIONS_POPOVER_HEIGHT.min((hud.y - POPOVER_GAP - EDGE_MARGIN).max(200.0));
-    let raw_x = hud.x + hud.width - w - 110.0;
+pub fn compute_options_popover_rect(
+    m: DesktopMetrics,
+    hud: LogicalRect,
+    ui_scale: f32,
+) -> LogicalRect {
+    let s = clamp_ui_scale(ui_scale);
+    let w = (OPTIONS_POPOVER_WIDTH * s).min((m.screen_width - EDGE_MARGIN * 2.0).max(220.0));
+    let h = (OPTIONS_POPOVER_HEIGHT * s).min((hud.y - POPOVER_GAP - EDGE_MARGIN).max(200.0));
+    let raw_x = hud.x + hud.width - w - (110.0 * s);
     let max_x = (m.screen_width - w - EDGE_MARGIN).max(EDGE_MARGIN);
     let x = raw_x.clamp(EDGE_MARGIN, max_x);
     let y = (hud.y - h - POPOVER_GAP).max(EDGE_MARGIN);
@@ -137,11 +163,12 @@ pub fn compute_options_popover_rect(m: DesktopMetrics, hud: LogicalRect) -> Logi
     }
 }
 
-/// Floating 5-second corner thumbnail anchored in the bottom-right corner,
+/// Floating 30-second corner thumbnail anchored in the bottom-right corner,
 /// staying clear of Bottom or RightBottom Deskbar.
-pub fn compute_corner_thumbnail_rect(m: DesktopMetrics) -> LogicalRect {
-    let w = CORNER_THUMB_WIDTH;
-    let h = CORNER_THUMB_HEIGHT;
+pub fn compute_corner_thumbnail_rect(m: DesktopMetrics, ui_scale: f32) -> LogicalRect {
+    let s = clamp_ui_scale(ui_scale);
+    let w = (CORNER_THUMB_WIDTH * s).min((m.screen_width - EDGE_MARGIN * 2.0).max(200.0));
+    let h = (CORNER_THUMB_HEIGHT * s).min((m.screen_height - EDGE_MARGIN * 2.0).max(150.0));
     let x = match m.deskbar_edge {
         DeskbarEdge::RightBottom => (m.deskbar_left - w - EDGE_MARGIN).max(EDGE_MARGIN),
         _ => (m.screen_width - w - EDGE_MARGIN).max(EDGE_MARGIN),
@@ -160,9 +187,10 @@ pub fn compute_corner_thumbnail_rect(m: DesktopMetrics) -> LogicalRect {
 
 /// Compact top-right recording status pill (`● 00:12 [Stop]`), staying clear of
 /// Top or RightTop Deskbar.
-pub fn compute_recording_pill_rect(m: DesktopMetrics) -> LogicalRect {
-    let w = RECORDING_PILL_WIDTH;
-    let h = RECORDING_PILL_HEIGHT;
+pub fn compute_recording_pill_rect(m: DesktopMetrics, ui_scale: f32) -> LogicalRect {
+    let s = clamp_ui_scale(ui_scale);
+    let w = (RECORDING_PILL_WIDTH * s).min((m.screen_width - EDGE_MARGIN * 2.0).max(160.0));
+    let h = (RECORDING_PILL_HEIGHT * s).min((m.screen_height - EDGE_MARGIN * 2.0).max(36.0));
     let x = match m.deskbar_edge {
         DeskbarEdge::RightTop => (m.deskbar_left - w - EDGE_MARGIN).max(EDGE_MARGIN),
         _ => (m.screen_width - w - EDGE_MARGIN).max(EDGE_MARGIN),
@@ -252,18 +280,52 @@ mod tests {
             deskbar_bottom: 899.0,
             scale_factor: 2.0,
         };
-        let hud = compute_hud_bar_rect(m);
+        let hud = compute_hud_bar_rect(m, 1.0);
         assert!(hud.y + hud.height < m.deskbar_top);
         assert!((hud.x + hud.width * 0.5 - 720.0).abs() <= 1.0);
 
-        let pop = compute_options_popover_rect(m, hud);
+        let pop = compute_options_popover_rect(m, hud, 1.0);
         assert!(pop.y + pop.height < hud.y);
+    }
+
+    #[test]
+    fn hidpi_font_scale_grows_hud_options_and_thumbnail_windows_cleanly() {
+        assert_eq!(ui_scale_for_font(12.0), 1.0);
+        assert_eq!(ui_scale_for_font(18.0), 1.5);
+        assert_eq!(ui_scale_for_font(f32::NAN), 1.0);
+
+        let m = DesktopMetrics {
+            screen_width: 1920.0,
+            screen_height: 1200.0,
+            deskbar_edge: DeskbarEdge::Bottom,
+            deskbar_left: 0.0,
+            deskbar_top: 1152.0,
+            deskbar_right: 1919.0,
+            deskbar_bottom: 1199.0,
+            scale_factor: 1.0,
+        };
+        let s = ui_scale_for_font(18.0);
+        let hud = compute_hud_bar_rect(m, s);
+        assert_eq!(hud.width, (HUD_BAR_WIDTH * 1.5).round());
+        assert_eq!(hud.height, (HUD_BAR_HEIGHT * 1.5).round());
+        assert!(hud.y + hud.height < m.deskbar_top);
+
+        let pop = compute_options_popover_rect(m, hud, s);
+        assert_eq!(pop.width, (OPTIONS_POPOVER_WIDTH * 1.5).round());
+        assert_eq!(pop.height, (OPTIONS_POPOVER_HEIGHT * 1.5).round());
+        assert!(pop.y >= EDGE_MARGIN);
+        assert!(pop.y + pop.height < hud.y);
+
+        let thumb = compute_corner_thumbnail_rect(m, s);
+        assert_eq!(thumb.width, (CORNER_THUMB_WIDTH * 1.5).round());
+        assert_eq!(thumb.height, (CORNER_THUMB_HEIGHT * 1.5).round());
+        assert!(thumb.y + thumb.height < m.deskbar_top);
     }
 
     #[test]
     fn recording_pill_clears_right_top_deskbar() {
         let m = DesktopMetrics::default(); // RightTop at x=1126..1279
-        let pill = compute_recording_pill_rect(m);
+        let pill = compute_recording_pill_rect(m, 1.0);
         assert!(pill.x + pill.width <= m.deskbar_left);
         assert_eq!(pill.y, EDGE_MARGIN);
     }

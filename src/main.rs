@@ -99,12 +99,16 @@ fn main() -> ExitCode {
 
     Application::with_platform(platform).run(move |cx| {
         let mut theme = HaikuTheme::from_system();
+        let sys_plain = theme.plain_font_size;
+        let sys_bold = theme.bold_font_size;
         if let Some(dark) = force_dark {
             theme = if dark {
                 HaikuTheme::dark()
             } else {
                 HaikuTheme::light()
             };
+            theme.plain_font_size = sys_plain;
+            theme.bold_font_size = sys_bold;
         }
         let metrics = query_desktop_metrics();
         open_capture_surface(
