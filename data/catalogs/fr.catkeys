@@ -13,6 +13,7 @@ Desktop	Capture		Bureau
 Other Location…	Capture		Autre emplacement…
 Timer	Capture		Minuteur
 None	Capture		Aucun
+3 Seconds	Capture		3 secondes
 5 Seconds	Capture		5 secondes
 10 Seconds	Capture		10 secondes
 Show Mouse Pointer	Capture		Afficher le pointeur
@@ -21,3 +22,5 @@ Copy to Clipboard	Capture		Copier dans le presse-papiers
 Copy	Capture		Copier
 Copied!	Capture		Copié !
 Trash	Capture		Corbeille
+Click to capture	Capture		Cliquer pour capturer
+Saved {ext}	Capture		{ext} enregistré

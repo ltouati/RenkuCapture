@@ -30,7 +30,7 @@ use renku_capture::capture::{
     hit_test_marquee_handle, hit_test_window, unique_output_path,
 };
 use renku_capture::hud_layout::{
-    DesktopMetrics, compute_hud_bar_rect, compute_options_popover_rect,
+    DesktopMetrics, LogicalRect, compute_hud_bar_rect, compute_options_popover_rect,
     floating_hud_window_flags, fullscreen_overlay_window_flags, logical_to_physical_rect,
     physical_to_logical_rect, ui_scale_for_font,
 };
@@ -38,12 +38,36 @@ use renku_capture::i18n::Catalog;
 use renku_capture::platform::{
     capture_screen, list_windows, pick_save_folder, screen_size, set_app_windows_hidden,
 };
-use renku_capture::settings::{CaptureSettings, default_save_dir};
+use renku_capture::settings::{CaptureSettings, default_save_dir, default_settings_path};
 use renku_kit::HaikuTheme;
 use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+
+fn point_in_hud_or_popover(
+    x: f32,
+    y: f32,
+    hud: LogicalRect,
+    pop: LogicalRect,
+    options_open: bool,
+) -> bool {
+    let on_hud = x >= hud.x - 8.0
+        && x <= hud.x + hud.width + 8.0
+        && y >= hud.y - 8.0
+        && y <= hud.y + hud.height + 8.0;
+    let on_pop = options_open
+        && x >= pop.x
+        && x <= pop.x + pop.width
+        && y >= pop.y
+        && y <= pop.y + pop.height;
+    on_hud || on_pop
+}
+
+fn format_window_capture_hint(catalog: &Catalog, title: &str) -> String {
+    format!("{title} — {}", catalog.tr("Click to capture"))
+}
 
 /// Optional automated trigger for CLI scripting / end-to-end verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +433,7 @@ fn render_hud_bar_strip(
 
 fn apply_options_action(
     settings: &mut CaptureSettings,
+    settings_path: &Path,
     action: OptionsAction,
     on_folder_picked: impl FnOnce(std::path::PathBuf, &mut App) + 'static,
     cx: &mut App,
@@ -416,7 +441,7 @@ fn apply_options_action(
     match action {
         OptionsAction::SaveToDesktop => {
             settings.save_dir = default_save_dir();
-            let _ = settings.save_default();
+            let _ = settings.save_to(settings_path);
         }
         OptionsAction::ChooseFolder => {
             let initial = settings.save_dir.clone();
@@ -433,19 +458,19 @@ fn apply_options_action(
         }
         OptionsAction::SetTimer(t) => {
             settings.timer = t;
-            let _ = settings.save_default();
+            let _ = settings.save_to(settings_path);
         }
         OptionsAction::ToggleCursor => {
             settings.include_cursor = !settings.include_cursor;
-            let _ = settings.save_default();
+            let _ = settings.save_to(settings_path);
         }
         OptionsAction::ToggleRememberSelection => {
             settings.remember_selection = !settings.remember_selection;
-            let _ = settings.save_default();
+            let _ = settings.save_to(settings_path);
         }
         OptionsAction::ToggleClipboard => {
             settings.copy_to_clipboard = !settings.copy_to_clipboard;
-            let _ = settings.save_default();
+            let _ = settings.save_to(settings_path);
         }
     }
 }
@@ -527,6 +552,7 @@ pub struct HudBarView {
     catalog: Catalog,
     mode: CaptureMode,
     settings: CaptureSettings,
+    settings_path: PathBuf,
     options_open: bool,
     options_generation: u64,
     options_window: Option<gpui::WindowHandle<StandaloneOptionsView>>,
@@ -575,6 +601,7 @@ impl HudBarView {
             catalog,
             mode,
             settings,
+            settings_path: default_settings_path(),
             options_open: false,
             options_generation: 0,
             options_window: None,
@@ -750,6 +777,7 @@ impl HudBarView {
             let catalog = self.catalog.clone();
             let save_dir = self.settings.save_dir.clone();
             let include_cursor = self.settings.include_cursor;
+            let copy_to_clipboard = self.settings.copy_to_clipboard;
             let old_window: AnyWindowHandle = window.window_handle();
             set_app_windows_hidden(true);
             RecordingPillView::open(
@@ -760,6 +788,7 @@ impl HudBarView {
                 save_dir,
                 None,
                 include_cursor,
+                copy_to_clipboard,
                 auto_stop_secs,
                 Some(old_window),
                 cx,
@@ -875,11 +904,12 @@ impl Render for StandaloneOptionsView {
                         let t2 = this_cb.clone();
                         apply_options_action(
                             &mut hud.settings,
+                            &hud.settings_path.clone(),
                             action,
                             move |picked_dir, cx| {
                                 let _ = p2.update(cx, |h, cx| {
                                     h.settings.save_dir = picked_dir.clone();
-                                    let _ = h.settings.save_default();
+                                    let _ = h.settings.save_to(&h.settings_path);
                                     cx.notify();
                                 });
                                 let _ = t2.update(cx, |opt, cx| {
@@ -911,6 +941,7 @@ pub struct OverlayView {
     catalog: Catalog,
     mode: CaptureMode,
     settings: CaptureSettings,
+    settings_path: PathBuf,
     backdrop: Option<Arc<RenderImage>>,
     windows: Vec<WindowCandidate>,
     hovered_window: Option<usize>,
@@ -921,6 +952,7 @@ pub struct OverlayView {
     options_open: bool,
     countdown_remaining: Option<u32>,
     countdown_task: Option<Task<()>>,
+    countdown_tick: Duration,
     transitioning: bool,
 }
 
@@ -991,6 +1023,7 @@ impl OverlayView {
             catalog,
             mode,
             settings,
+            settings_path: default_settings_path(),
             backdrop,
             windows,
             hovered_window,
@@ -1000,6 +1033,7 @@ impl OverlayView {
             options_open: false,
             countdown_remaining: None,
             countdown_task: None,
+            countdown_tick: Duration::from_secs(1),
             transitioning: false,
         }
     }
@@ -1056,24 +1090,28 @@ impl OverlayView {
         }
     }
 
+    fn persist_selection_if_remembered(&mut self) {
+        if self.settings.remember_selection
+            && matches!(self.mode, CaptureMode::Selection | CaptureMode::RecordSelection)
+        {
+            self.settings.last_selection = Some(self.selection);
+            let _ = self.settings.save_to(&self.settings_path);
+        }
+    }
+
     fn trigger_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.transitioning || self.countdown_remaining.is_some() {
             return;
         }
         self.options_open = false;
-        if self.settings.remember_selection
-            && matches!(self.mode, CaptureMode::Selection | CaptureMode::RecordSelection)
-        {
-            self.settings.last_selection = Some(self.selection);
-            let _ = self.settings.save_default();
-        }
-        let target = self.target_physical_rect();
-        if self.mode == CaptureMode::Window && target.is_none() {
+        let initial_target = self.target_physical_rect();
+        if self.mode == CaptureMode::Window && initial_target.is_none() {
             return;
         }
 
         let delay = self.settings.timer.seconds();
         if delay > 0 {
+            let tick = self.countdown_tick;
             self.countdown_remaining = Some(delay);
             cx.notify();
             self.countdown_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1082,17 +1120,22 @@ impl OverlayView {
                         v.countdown_remaining = Some(rem);
                         cx.notify();
                     });
-                    cx.background_executor()
-                        .timer(Duration::from_secs(1))
-                        .await;
+                    cx.background_executor().timer(tick).await;
                 }
                 let _ = this.update_in(cx, |v, window, cx| {
                     v.countdown_remaining = None;
-                    v.run_immediate_capture(target, window, cx);
+                    v.persist_selection_if_remembered();
+                    let final_target = v.target_physical_rect();
+                    if v.mode == CaptureMode::Window && final_target.is_none() {
+                        cx.notify();
+                        return;
+                    }
+                    v.run_immediate_capture(final_target, window, cx);
                 });
             }));
         } else {
-            self.run_immediate_capture(target, window, cx);
+            self.persist_selection_if_remembered();
+            self.run_immediate_capture(initial_target, window, cx);
         }
     }
 
@@ -1126,6 +1169,7 @@ impl OverlayView {
             let catalog = self.catalog.clone();
             let save_dir = self.settings.save_dir.clone();
             let include_cursor = self.settings.include_cursor;
+            let copy_to_clipboard = self.settings.copy_to_clipboard;
             let old_window: AnyWindowHandle = window.window_handle();
             set_app_windows_hidden(true);
             RecordingPillView::open(
@@ -1136,6 +1180,7 @@ impl OverlayView {
                 save_dir,
                 target,
                 include_cursor,
+                copy_to_clipboard,
                 auto_stop_secs,
                 Some(old_window),
                 cx,
@@ -1191,22 +1236,26 @@ impl Render for OverlayView {
             .h_full()
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        if this.countdown_remaining.is_some() {
-                            this.countdown_remaining = None;
-                            this.countdown_task = None;
-                            cx.notify();
-                        } else if this.options_open {
-                            this.options_open = false;
-                            cx.notify();
-                        } else {
-                            if let Some(bg) = this.backdrop.take() {
-                                let _ = window.drop_image(bg);
-                            }
-                            cx.quit();
+                if ev.keystroke.key == "escape" {
+                    if this.countdown_remaining.is_some() {
+                        this.countdown_remaining = None;
+                        this.countdown_task = None;
+                        cx.notify();
+                    } else if this.options_open {
+                        this.options_open = false;
+                        cx.notify();
+                    } else {
+                        if let Some(bg) = this.backdrop.take() {
+                            let _ = window.drop_image(bg);
                         }
+                        cx.quit();
                     }
+                    return;
+                }
+                if this.options_open {
+                    return;
+                }
+                match ev.keystroke.key.as_str() {
                     "enter" => this.trigger_capture(window, cx),
                     "1" => this.switch_mode(CaptureMode::FullScreen, window, cx),
                     "2" => this.switch_mode(CaptureMode::Window, window, cx),
@@ -1221,17 +1270,8 @@ impl Render for OverlayView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let x: f32 = ev.position.x.into();
                     let y: f32 = ev.position.y.into();
-                    let on_hud = x >= hud.x - 8.0
-                        && x <= hud.x + hud.width + 8.0
-                        && y >= hud.y - 8.0
-                        && y <= hud.y + hud.height + 8.0;
-                    let on_pop = this.options_open
-                        && x >= pop.x
-                        && x <= pop.x + pop.width
-                        && y >= pop.y
-                        && y <= pop.y + pop.height;
                     // Ignore clicks on the bottom HUD bar or open Options card.
-                    if on_hud || on_pop {
+                    if point_in_hud_or_popover(x, y, hud, pop, this.options_open) {
                         return;
                     }
                     if this.options_open {
@@ -1288,6 +1328,9 @@ impl Render for OverlayView {
                         cx.notify();
                     }
                 } else if this.mode == CaptureMode::Window {
+                    if point_in_hud_or_popover(x, y, hud, pop, this.options_open) {
+                        return;
+                    }
                     let px_x = (x * this.metrics.scale_factor).round().max(0.0) as u32;
                     let px_y = (y * this.metrics.scale_factor).round().max(0.0) as u32;
                     let hit = hit_test_window(&this.windows, px_x, px_y);
@@ -1405,7 +1448,8 @@ impl Render for OverlayView {
                     .flatten(),
                 |el, win| {
                     let lr = physical_to_logical_rect(win.rect, self.metrics.scale_factor);
-                    let label: SharedString = format!("{} — Click to capture", win.title).into();
+                    let label: SharedString =
+                        format_window_capture_hint(&self.catalog, &win.title).into();
                     let pill_y = if lr.y >= 38 { lr.y as f32 - 34.0 } else { lr.y as f32 + 12.0 };
                     el.child(
                         div()
@@ -1463,6 +1507,7 @@ impl Render for OverlayView {
             .when(self.options_open, |el| {
                 el.child(
                     div()
+                        .occlude()
                         .absolute()
                         .left(px(pop.x))
                         .top(px(pop.y))
@@ -1478,11 +1523,12 @@ impl Render for OverlayView {
                                     let e3 = e2.clone();
                                     apply_options_action(
                                         &mut this.settings,
+                                        &this.settings_path.clone(),
                                         action,
                                         move |picked, cx| {
                                             let _ = e3.update(cx, |o, cx| {
                                                 o.settings.save_dir = picked;
-                                                let _ = o.settings.save_default();
+                                                let _ = o.settings.save_to(&o.settings_path);
                                                 cx.notify();
                                             });
                                         },
@@ -1497,6 +1543,7 @@ impl Render for OverlayView {
             // 7. Floating bottom-center HUD bar
             .child(
                 div()
+                    .occlude()
                     .absolute()
                     .left(px(hud.x))
                     .top(px(hud.y))
@@ -1532,5 +1579,979 @@ impl Render for OverlayView {
                         },
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Application, Keystroke, Modifiers, PlatformInput, Point};
+    use renku_capture::capture::TimerDelay;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "renku_capture_ui_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    fn mouse_move(pressed: Option<MouseButton>, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: Point::new(px(x), px(y)),
+            pressed_button: pressed,
+            modifiers: Modifiers::default(),
+        })
+    }
+
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn key_down(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn draw_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle) {
+        let _ = cx.update_window(win, |_, window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn dispatch_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle, ev: PlatformInput) {
+        let _ = cx.update_window(win, |_, window, cx| {
+            window.dispatch_event(ev, cx);
+        });
+    }
+
+    fn click_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle, x: f32, y: f32) {
+        dispatch_win(cx, win, mouse_down(MouseButton::Left, x, y));
+        dispatch_win(cx, win, mouse_up(MouseButton::Left, x, y));
+    }
+
+    fn default_metrics() -> DesktopMetrics {
+        DesktopMetrics {
+            screen_width: 1280.0,
+            screen_height: 800.0,
+            scale_factor: 1.0,
+            ..DesktopMetrics::default()
+        }
+    }
+
+    #[test]
+    fn overlay_marquee_drag_move_resize_create_new_and_remember_selection() {
+        let tmp = temp_test_dir("marquee");
+        let settings_path = tmp.join("settings.json");
+        let save_dir = tmp.join("shots");
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+        let settings_path_run = settings_path.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = default_metrics();
+            let theme = HaikuTheme::light();
+            let catalog = Catalog::load_for_locale(Some("en"));
+            let settings = CaptureSettings {
+                save_dir,
+                timer: TimerDelay::None,
+                include_cursor: false,
+                copy_to_clipboard: false,
+                remember_selection: true,
+                last_selection: Some(CaptureRect {
+                    x: 200,
+                    y: 150,
+                    w: 300,
+                    h: 200,
+                }),
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(metrics.screen_width), px(metrics.screen_height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let sp = settings_path_run.clone();
+            let open_task = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    let mut v = OverlayView::new(
+                        plat_run,
+                        metrics,
+                        theme,
+                        catalog,
+                        CaptureMode::Selection,
+                        settings,
+                        None,
+                        Vec::new(),
+                        AutoAction::None,
+                        window,
+                        cx,
+                    );
+                    v.settings_path = sp;
+                    v
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                draw_win(cx, win);
+
+                // Initial restored selection from Remember Last Selection
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.selection,
+                        CaptureRect {
+                            x: 200,
+                            y: 150,
+                            w: 300,
+                            h: 200
+                        }
+                    );
+                });
+
+                // 1. Move marquee by (+40, +30)
+                dispatch_win(cx, win, mouse_down(MouseButton::Left, 350.0, 250.0));
+                dispatch_win(cx, win, mouse_move(Some(MouseButton::Left), 390.0, 280.0));
+                dispatch_win(cx, win, mouse_up(MouseButton::Left, 390.0, 280.0));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.selection,
+                        CaptureRect {
+                            x: 240,
+                            y: 180,
+                            w: 300,
+                            h: 200
+                        }
+                    );
+                });
+
+                // 2. Corner resize (BottomRight at 540, 380 -> 600, 440)
+                dispatch_win(cx, win, mouse_down(MouseButton::Left, 540.0, 380.0));
+                dispatch_win(cx, win, mouse_move(Some(MouseButton::Left), 600.0, 440.0));
+                dispatch_win(cx, win, mouse_up(MouseButton::Left, 600.0, 440.0));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.selection,
+                        CaptureRect {
+                            x: 240,
+                            y: 180,
+                            w: 360,
+                            h: 260
+                        }
+                    );
+                });
+
+                // 3. Edge resize (Right edge at 600, 310 -> 560, 310)
+                dispatch_win(cx, win, mouse_down(MouseButton::Left, 600.0, 310.0));
+                dispatch_win(cx, win, mouse_move(Some(MouseButton::Left), 560.0, 310.0));
+                dispatch_win(cx, win, mouse_up(MouseButton::Left, 560.0, 310.0));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.selection,
+                        CaptureRect {
+                            x: 240,
+                            y: 180,
+                            w: 320,
+                            h: 260
+                        }
+                    );
+                });
+
+                // 4. CreateNew outside marquee (100, 90 -> 340, 270)
+                dispatch_win(cx, win, mouse_down(MouseButton::Left, 100.0, 90.0));
+                dispatch_win(cx, win, mouse_move(Some(MouseButton::Left), 340.0, 270.0));
+                dispatch_win(cx, win, mouse_up(MouseButton::Left, 340.0, 270.0));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.selection,
+                        CaptureRect {
+                            x: 100,
+                            y: 90,
+                            w: 240,
+                            h: 180
+                        }
+                    );
+                });
+
+                // 5. Trigger capture with Remember Last Selection -> persists settings.json
+                let _ = handle.update(cx, |v, window, cx| {
+                    v.trigger_capture(window, cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+
+                passed_run.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let persisted = CaptureSettings::load_from(&settings_path);
+        assert_eq!(
+            persisted.last_selection,
+            Some(CaptureRect {
+                x: 100,
+                y: 90,
+                w: 240,
+                h: 180
+            })
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn overlay_window_mode_hover_blocks_behind_options_card_and_hud() {
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = default_metrics();
+            let theme = HaikuTheme::light();
+            let ui_scale = ui_scale_for_font(theme.plain_font_size);
+            let hud = compute_hud_bar_rect(metrics, ui_scale);
+            let pop = compute_options_popover_rect(metrics, hud, ui_scale);
+
+            // Window 0 in top-left; Window 1 spans behind both HUD and Options card.
+            let windows = vec![
+                WindowCandidate {
+                    token: 1,
+                    title: "TopLeft".into(),
+                    rect: CaptureRect {
+                        x: 50,
+                        y: 50,
+                        w: 300,
+                        h: 220,
+                    },
+                },
+                WindowCandidate {
+                    token: 2,
+                    title: "BehindControls".into(),
+                    rect: CaptureRect {
+                        x: 200,
+                        y: 250,
+                        w: 960,
+                        h: 530,
+                    },
+                },
+            ];
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(metrics.screen_width), px(metrics.screen_height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let open_task = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    OverlayView::new(
+                        plat_run,
+                        metrics,
+                        theme,
+                        Catalog::load_for_locale(Some("en")),
+                        CaptureMode::Window,
+                        CaptureSettings::default(),
+                        None,
+                        windows,
+                        AutoAction::None,
+                        window,
+                        cx,
+                    )
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                draw_win(cx, win);
+
+                // Hover over Window 0
+                dispatch_win(cx, win, mouse_move(None, 120.0, 120.0));
+                let _ = handle.update(cx, |v, _, _| assert_eq!(v.hovered_window, Some(0)));
+
+                // Hover over HUD (which sits directly over Window 1): MUST NOT mutate hovered_window!
+                dispatch_win(
+                    cx,
+                    win,
+                    mouse_move(None, hud.x + hud.width * 0.5, hud.y + hud.height * 0.5),
+                );
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.hovered_window,
+                        Some(0),
+                        "hovering over HUD bar must not change hovered_window behind it"
+                    );
+                });
+
+                // Open Options card while hovered_window == Some(0)
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.options_open = true;
+                    cx.notify();
+                });
+                draw_win(cx, win);
+
+                // Hover over Options card (which sits directly over Window 1): MUST NOT mutate hovered_window!
+                dispatch_win(
+                    cx,
+                    win,
+                    mouse_move(None, pop.x + pop.width * 0.5, pop.y + pop.height * 0.5),
+                );
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.hovered_window,
+                        Some(0),
+                        "hovering over Options card must not change hovered_window behind it"
+                    );
+                });
+
+                // Close Options card -> hovering that exact area now hits Window 1
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.options_open = false;
+                    cx.notify();
+                });
+                draw_win(cx, win);
+                dispatch_win(
+                    cx,
+                    win,
+                    mouse_move(None, pop.x + pop.width * 0.5, pop.y + pop.height * 0.5),
+                );
+                let _ = handle.update(cx, |v, _, _| assert_eq!(v.hovered_window, Some(1)));
+
+                passed_run.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+    }
+
+    #[test]
+    fn overlay_options_open_guards_keys_and_escape_follows_hierarchy() {
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_run = timed_out.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = default_metrics();
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(metrics.screen_width), px(metrics.screen_height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let open_task = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    let mut v = OverlayView::new(
+                        plat_run,
+                        metrics,
+                        HaikuTheme::light(),
+                        Catalog::load_for_locale(Some("en")),
+                        CaptureMode::Selection,
+                        CaptureSettings::default(),
+                        None,
+                        Vec::new(),
+                        AutoAction::None,
+                        window,
+                        cx,
+                    );
+                    v.options_open = true;
+                    v
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                draw_win(cx, win);
+
+                // While options_open is true, Enter and 1..=5 MUST NOT capture or change mode!
+                for key in ["enter", "1", "2", "3", "4", "5"] {
+                    dispatch_win(cx, win, key_down(key));
+                    let _ = handle.update(cx, |v, _, _| {
+                        assert!(v.options_open, "key '{key}' must not close options");
+                        assert_eq!(
+                            v.mode,
+                            CaptureMode::Selection,
+                            "key '{key}' must not change mode while options_open"
+                        );
+                        assert!(
+                            !v.transitioning && v.countdown_remaining.is_none(),
+                            "key '{key}' must not trigger capture while options_open"
+                        );
+                    });
+                }
+
+                // Escape hierarchy: 1) countdown -> 2) options -> 3) quit
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.countdown_remaining = Some(3);
+                    cx.notify();
+                });
+                dispatch_win(cx, win, key_down("escape"));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.countdown_remaining, None);
+                    assert!(v.options_open, "first Escape must cancel countdown only");
+                });
+
+                dispatch_win(cx, win, key_down("escape"));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(!v.options_open, "second Escape must close options");
+                });
+
+                // Watchdog so test fails quickly if final Escape fails to quit
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    timed_out_run.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+
+                passed_run.set(true);
+                dispatch_win(cx, win, key_down("escape"));
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        assert!(!timed_out.get(), "final Escape must quit OverlayView");
+    }
+
+    #[test]
+    fn overlay_timer_countdown_reads_target_rect_at_end_of_countdown() {
+        let tmp = temp_test_dir("countdown_target");
+        let settings_path = tmp.join("settings.json");
+        let save_dir = tmp.join("shots");
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+        let save_dir_run = save_dir.clone();
+        let save_dir_poll = save_dir.clone();
+        let settings_path_run = settings_path.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = default_metrics();
+            let settings = CaptureSettings {
+                save_dir: save_dir_run,
+                timer: TimerDelay::ThreeSec,
+                include_cursor: false,
+                copy_to_clipboard: false,
+                remember_selection: true,
+                last_selection: Some(CaptureRect {
+                    x: 100,
+                    y: 100,
+                    w: 200,
+                    h: 160,
+                }),
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(metrics.screen_width), px(metrics.screen_height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let sp = settings_path_run.clone();
+            let open_task = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    let mut v = OverlayView::new(
+                        plat_run,
+                        metrics,
+                        HaikuTheme::light(),
+                        Catalog::load_for_locale(Some("en")),
+                        CaptureMode::Selection,
+                        settings,
+                        None,
+                        Vec::new(),
+                        AutoAction::None,
+                        window,
+                        cx,
+                    );
+                    v.settings_path = sp;
+                    v.countdown_tick = Duration::from_millis(25);
+                    v
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                draw_win(cx, win);
+
+                let _ = handle.update(cx, |v, window, cx| {
+                    v.trigger_capture(window, cx);
+                    assert_eq!(v.countdown_remaining, Some(3));
+                });
+
+                // Resize marquee DURING the 3s countdown!
+                cx.background_executor()
+                    .timer(Duration::from_millis(15))
+                    .await;
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.selection = CaptureRect {
+                        x: 120,
+                        y: 110,
+                        w: 420,
+                        h: 260,
+                    };
+                    cx.notify();
+                });
+
+                // Wait for 3 * 25ms countdown + 75ms hide delay + PNG write
+                for _ in 0..40 {
+                    if std::fs::read_dir(&save_dir_poll)
+                        .ok()
+                        .and_then(|mut it| it.next())
+                        .is_some()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                }
+
+                passed_run.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let png_path = std::fs::read_dir(&save_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+            .expect("countdown capture must produce a PNG file");
+        let dims = image::image_dimensions(&png_path).unwrap();
+        assert_eq!(
+            dims,
+            (420, 260),
+            "capture must use target rect at END of countdown, not stale pre-countdown rect"
+        );
+        let persisted = CaptureSettings::load_from(&settings_path);
+        assert_eq!(
+            persisted.last_selection,
+            Some(CaptureRect {
+                x: 120,
+                y: 110,
+                w: 420,
+                h: 260
+            })
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn options_card_clicks_every_option_and_persists_settings_json() {
+        let tmp = temp_test_dir("options_card");
+        let settings_path = tmp.join("settings.json");
+
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+        let custom_dir = tmp.join("custom_dir");
+        let settings_path_run = settings_path.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = default_metrics();
+            let theme = HaikuTheme::light();
+            let ui_scale = ui_scale_for_font(theme.plain_font_size);
+            let hud = compute_hud_bar_rect(metrics, ui_scale);
+            let pop = compute_options_popover_rect(metrics, hud, ui_scale);
+
+            let initial_settings = CaptureSettings {
+                save_dir: custom_dir,
+                timer: TimerDelay::TenSec,
+                include_cursor: true,
+                copy_to_clipboard: true,
+                remember_selection: true,
+                last_selection: None,
+            };
+
+            let hud_opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(hud.x), px(hud.y)),
+                    size(px(hud.width), px(hud.height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let sp = settings_path_run.clone();
+            let open_hud = cx.open_window(hud_opts, move |window, cx| {
+                cx.new(|cx| {
+                    let mut h = HudBarView::new(
+                        plat_run,
+                        metrics,
+                        theme,
+                        Catalog::load_for_locale(Some("en")),
+                        CaptureMode::FullScreen,
+                        initial_settings,
+                        AutoAction::None,
+                        window,
+                        cx,
+                    );
+                    h.settings_path = sp;
+                    h
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let hud_handle = open_hud.await.unwrap();
+                let hud_win: AnyWindowHandle = hud_handle.into();
+                draw_win(cx, hud_win);
+
+                // Open StandaloneOptionsView via HudBarView::toggle_options_popover
+                let _ = hud_handle.update(cx, |hud, _, cx| {
+                    hud.toggle_options_popover(cx);
+                });
+                let mut opt_handle = None;
+                for _ in 0..20 {
+                    opt_handle = hud_handle
+                        .update(cx, |hud, _, _| hud.options_window)
+                        .unwrap();
+                    if opt_handle.is_some() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                let opt_handle = opt_handle.expect("options popover window must open");
+                let opt_win: AnyWindowHandle = opt_handle.into();
+                draw_win(cx, opt_win);
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                draw_win(cx, opt_win);
+
+                // Probe vertical scan across the Options card to click every option row cleanly
+                // and verify each expected transition & settings.json persistence.
+                let mut hit_desktop = false;
+                let mut hit_none = false;
+                let mut hit_3s = false;
+                let mut hit_5s = false;
+                let mut hit_10s = false;
+                let mut cursor_toggled = false;
+                let mut remember_toggled = false;
+                let mut clipboard_toggled = false;
+
+                let mut prev = hud_handle
+                    .update(cx, |h, _, _| h.settings.clone())
+                    .unwrap();
+                let click_x = pop.width * 0.5;
+                let mut y = 24.0;
+                while y < pop.height - 6.0 {
+                    // Skip the "Other Location..." row (which invokes native filepanel) by checking
+                    // if clicking Desktop already happened and we're still in the Save To section.
+                    if hit_desktop && y < 100.0 {
+                        y += 12.0;
+                        continue;
+                    }
+                    click_win(cx, opt_win, click_x, y);
+                    draw_win(cx, opt_win);
+                    let cur = hud_handle
+                        .update(cx, |h, _, _| h.settings.clone())
+                        .unwrap();
+                    if cur != prev {
+                        let on_disk = CaptureSettings::load_from(&settings_path_run);
+                        assert_eq!(
+                            on_disk, cur,
+                            "settings.json must persist immediately on click at y={y}"
+                        );
+                        let opt_view_settings = opt_handle
+                            .update(cx, |o, _, _| o.settings.clone())
+                            .unwrap();
+                        assert_eq!(
+                            opt_view_settings, cur,
+                            "StandaloneOptionsView radio/check state must stay in sync"
+                        );
+
+                        if cur.save_dir == default_save_dir() && prev.save_dir != default_save_dir()
+                        {
+                            hit_desktop = true;
+                        }
+                        if cur.timer == TimerDelay::None && prev.timer != TimerDelay::None {
+                            hit_none = true;
+                        }
+                        if cur.timer == TimerDelay::ThreeSec && prev.timer != TimerDelay::ThreeSec {
+                            hit_3s = true;
+                        }
+                        if cur.timer == TimerDelay::FiveSec && prev.timer != TimerDelay::FiveSec {
+                            hit_5s = true;
+                        }
+                        if cur.timer == TimerDelay::TenSec && prev.timer != TimerDelay::TenSec {
+                            hit_10s = true;
+                        }
+                        if cur.include_cursor != prev.include_cursor {
+                            cursor_toggled = true;
+                        }
+                        if cur.remember_selection != prev.remember_selection {
+                            remember_toggled = true;
+                        }
+                        if cur.copy_to_clipboard != prev.copy_to_clipboard {
+                            clipboard_toggled = true;
+                        }
+                        prev = cur;
+                        // Advance past this row so we don't double-toggle checkboxes.
+                        y += 22.0;
+                    } else {
+                        y += 8.0;
+                    }
+                }
+
+                assert!(hit_desktop, "Desktop option row must be clickable");
+                assert!(hit_none, "None timer row must be clickable");
+                assert!(hit_3s, "3 Seconds timer row must be present and clickable");
+                assert!(hit_5s, "5 Seconds timer row must be clickable");
+                assert!(hit_10s, "10 Seconds timer row must be clickable");
+                assert!(cursor_toggled, "Show Mouse Pointer toggle must be clickable");
+                assert!(
+                    remember_toggled,
+                    "Remember Last Selection toggle must be clickable"
+                );
+                assert!(
+                    clipboard_toggled,
+                    "Copy to Clipboard toggle must be clickable"
+                );
+
+                // Escape inside StandaloneOptionsView closes popover cleanly
+                dispatch_win(cx, opt_win, key_down("escape"));
+                let _ = hud_handle.update(cx, |h, _, _| {
+                    assert!(!h.options_open, "Escape in Options popover must close it");
+                });
+
+                passed_run.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hud_bar_keys_1_to_5_and_escape_hierarchy() {
+        // Test in-place mode switches (1 <-> 4) and Escape hierarchy (countdown -> options -> quit)
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_run = timed_out.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = default_metrics();
+            let theme = HaikuTheme::light();
+            let hud = compute_hud_bar_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(hud.x), px(hud.y)),
+                    size(px(hud.width), px(hud.height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let open_task = cx.open_window(opts, move |window, cx| {
+                cx.new(|cx| {
+                    HudBarView::new(
+                        plat_run,
+                        metrics,
+                        theme,
+                        Catalog::load_for_locale(Some("en")),
+                        CaptureMode::FullScreen,
+                        CaptureSettings::default(),
+                        AutoAction::None,
+                        window,
+                        cx,
+                    )
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                draw_win(cx, win);
+
+                dispatch_win(cx, win, key_down("4"));
+                let _ = handle.update(cx, |h, _, _| {
+                    assert_eq!(h.mode, CaptureMode::RecordFullScreen);
+                });
+                dispatch_win(cx, win, key_down("1"));
+                let _ = handle.update(cx, |h, _, _| {
+                    assert_eq!(h.mode, CaptureMode::FullScreen);
+                });
+
+                // Escape hierarchy: countdown -> options -> quit
+                let _ = handle.update(cx, |h, _, cx| {
+                    h.countdown_remaining = Some(5);
+                    h.options_open = true;
+                    cx.notify();
+                });
+                dispatch_win(cx, win, key_down("escape"));
+                let _ = handle.update(cx, |h, _, _| {
+                    assert_eq!(h.countdown_remaining, None);
+                    assert!(h.options_open);
+                });
+                dispatch_win(cx, win, key_down("escape"));
+                let _ = handle.update(cx, |h, _, _| {
+                    assert!(!h.options_open);
+                });
+
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    timed_out_run.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+
+                passed_run.set(true);
+                dispatch_win(cx, win, key_down("escape"));
+            })
+            .detach();
+        });
+        assert!(passed.get());
+        assert!(!timed_out.get(), "final Escape must quit HudBarView");
+
+        // Verify keys 2, 3, 5 each initiate transition to OverlayView
+        for (key, _expected_mode) in [
+            ("2", CaptureMode::Window),
+            ("3", CaptureMode::Selection),
+            ("5", CaptureMode::RecordSelection),
+        ] {
+            let platform = RenkuPlatform::new_headless_software(100_000);
+            let plat_run = platform.clone();
+            let transitioned = Rc::new(Cell::new(false));
+            let transitioned_run = transitioned.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let metrics = default_metrics();
+                let theme = HaikuTheme::light();
+                let hud = compute_hud_bar_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(hud.x), px(hud.y)),
+                        size(px(hud.width), px(hud.height)),
+                    ))),
+                    titlebar: None,
+                    ..Default::default()
+                };
+                let open_task = cx.open_window(opts, move |window, cx| {
+                    cx.new(|cx| {
+                        HudBarView::new(
+                            plat_run,
+                            metrics,
+                            theme,
+                            Catalog::load_for_locale(Some("en")),
+                            CaptureMode::FullScreen,
+                            CaptureSettings::default(),
+                            AutoAction::None,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+                    dispatch_win(cx, win, key_down(key));
+                    let _ = handle.update(cx, |h, _, _| {
+                        transitioned_run.set(h.transitioning);
+                    });
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+            assert!(
+                transitioned.get(),
+                "HudBarView key '{key}' must initiate transition to overlay"
+            );
+        }
+    }
+
+    #[test]
+    fn all_new_ui_strings_are_localized_across_all_five_catalogs() {
+        assert_eq!(
+            format_window_capture_hint(&Catalog::load_for_locale(Some("en")), "Terminal"),
+            "Terminal — Click to capture"
+        );
+        assert_eq!(
+            format_window_capture_hint(&Catalog::load_for_locale(Some("fr")), "Terminal"),
+            "Terminal — Cliquer pour capturer"
+        );
+        for loc in ["de", "es", "fr", "ja"] {
+            let cat = Catalog::load_for_locale(Some(loc));
+            assert_ne!(
+                cat.tr("3 Seconds"),
+                "3 Seconds",
+                "'{loc}' must translate '3 Seconds'"
+            );
+            assert_ne!(
+                cat.tr("Click to capture"),
+                "Click to capture",
+                "'{loc}' must translate 'Click to capture'"
+            );
+            assert_ne!(
+                cat.tr("Saved {ext}"),
+                "Saved {ext}",
+                "'{loc}' must translate 'Saved {{ext}}'"
+            );
+            assert!(
+                cat.tr("Saved {ext}").contains("{ext}"),
+                "'{loc}' translation of 'Saved {{ext}}' must preserve '{{ext}}' placeholder"
+            );
+        }
     }
 }

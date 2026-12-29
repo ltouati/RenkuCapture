@@ -293,4 +293,16 @@ mod tests {
         assert_eq!(parsed.save_dir, default_save_dir());
         assert_eq!(parsed.timer, TimerDelay::TenSec);
     }
+
+    #[test]
+    fn settings_three_sec_timer_roundtrips_cleanly() {
+        let cfg = CaptureSettings {
+            timer: TimerDelay::ThreeSec,
+            ..CaptureSettings::default()
+        };
+        let json = cfg.to_json();
+        assert!(json.contains("\"timer_seconds\": 3"));
+        let parsed = CaptureSettings::parse_json(&json);
+        assert_eq!(parsed.timer, TimerDelay::ThreeSec);
+    }
 }

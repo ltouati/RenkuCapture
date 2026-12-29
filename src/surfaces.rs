@@ -11,9 +11,9 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window, WindowBounds, WindowKind,
-    WindowOptions, div, img, point, px, rgb, rgba, size,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, Window,
+    WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, rgba, size,
 };
 use gpui_renku::RenkuPlatform;
 use image::{ImageBuffer, Rgba};
@@ -29,14 +29,24 @@ use renku_capture::platform::{
 use renku_capture::settings::{CaptureSettings, default_save_dir};
 use renku_kit::HaikuTheme;
 use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CORNER_THUMB_TTL: Duration = Duration::from_secs(30);
+const CORNER_THUMB_IMAGE_FIT: ObjectFit = ObjectFit::Contain;
 const RECORD_FPS: u32 = 10;
+
+fn format_video_saved_subtitle(catalog: &Catalog, saved_path: &Path) -> String {
+    let ext = saved_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4")
+        .to_ascii_uppercase();
+    catalog.tr("Saved {ext}").replace("{ext}", &ext)
+}
 
 /// Wall-clock auto-dismiss accumulator that pauses cleanly while hovered
 /// without drifting across discrete timer wakes.
@@ -254,13 +264,7 @@ impl Render for CornerThumbView {
         };
         let trash_label: SharedString = self.catalog.tr("Trash").to_string().into();
         let subtitle: SharedString = if self.is_video {
-            let ext = self
-                .saved_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("mp4")
-                .to_ascii_uppercase();
-            format!("Saved {ext}").into()
+            format_video_saved_subtitle(&self.catalog, &self.saved_path).into()
         } else {
             format!("{} × {}", self.dims.0, self.dims.1).into()
         };
@@ -307,7 +311,12 @@ impl Render for CornerThumbView {
                         }),
                     )
                     .when_some(self.thumbnail.clone(), |el, thumb| {
-                        el.child(img(thumb).w_full().h_full())
+                        el.child(
+                            img(thumb)
+                                .w_full()
+                                .h_full()
+                                .object_fit(CORNER_THUMB_IMAGE_FIT),
+                        )
                     })
                     .when(self.thumbnail.is_none(), |el| {
                         el.flex()
@@ -437,6 +446,7 @@ impl RecordingPillView {
         save_dir: PathBuf,
         rect: Option<CaptureRect>,
         include_cursor: bool,
+        copy_to_clipboard: bool,
         auto_stop_secs: Option<u64>,
         close_after: Option<AnyWindowHandle>,
         cx: &mut App,
@@ -469,6 +479,7 @@ impl RecordingPillView {
                         save_dir,
                         rect,
                         include_cursor,
+                        copy_to_clipboard,
                         auto_stop_secs,
                         window,
                         cx,
@@ -496,6 +507,7 @@ impl RecordingPillView {
         save_dir: PathBuf,
         rect: Option<CaptureRect>,
         include_cursor: bool,
+        copy_to_clipboard: bool,
         auto_stop_secs: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -582,6 +594,11 @@ impl RecordingPillView {
                 });
                 match finished {
                     (Some(path), last_frame) => {
+                        if copy_to_clipboard {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                path.display().to_string(),
+                            ));
+                        }
                         let dims = last_frame
                             .as_ref()
                             .map(|f| (f.width, f.height))
@@ -851,6 +868,13 @@ pub fn render_options_card(
             cb.clone(),
         ))
         .child(row(
+            "opt-timer-3",
+            settings.timer == TimerDelay::ThreeSec,
+            catalog.tr("3 Seconds").to_string(),
+            OptionsAction::SetTimer(TimerDelay::ThreeSec),
+            cb.clone(),
+        ))
+        .child(row(
             "opt-timer-5",
             settings.timer == TimerDelay::FiveSec,
             catalog.tr("5 Seconds").to_string(),
@@ -905,6 +929,76 @@ pub fn render_options_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{
+        Application, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        PlatformInput, Point,
+    };
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static SURF_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = SURF_TEST_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "renku_capture_surf_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    fn mouse_move(x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: Point::new(px(x), px(y)),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        })
+    }
+
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn key_down(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn draw_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle) {
+        let _ = cx.update_window(win, |_, window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn dispatch_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle, ev: PlatformInput) {
+        let _ = cx.update_window(win, |_, window, cx| {
+            window.dispatch_event(ev, cx);
+        });
+    }
 
     #[test]
     fn auto_dismiss_tracker_pauses_while_hovered_and_fires_at_exact_ttl() {
@@ -915,5 +1009,481 @@ mod tests {
         // Unhovering resumes from 10s elapsed.
         assert!(!tracker.advance(Duration::from_secs(19), false));
         assert!(tracker.advance(Duration::from_secs(1), false));
+    }
+
+    #[test]
+    fn corner_thumb_hover_copy_trash_dismiss_and_escape() {
+        let tmp = temp_dir("corner_thumb");
+        let shot_path = tmp.join("Screenshot_test.png");
+        std::fs::write(&shot_path, b"fake-png").unwrap();
+
+        // 1. Hover pauses auto-dismiss, Copy updates label & clipboard, and x dismisses cleanly
+        {
+            let platform = RenkuPlatform::new_headless_software(100_000);
+            let passed = Rc::new(Cell::new(false));
+            let passed_run = passed.clone();
+            let timed_out = Rc::new(Cell::new(false));
+            let timed_out_run = timed_out.clone();
+            let saved = shot_path.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let metrics = DesktopMetrics::default();
+                let theme = HaikuTheme::light();
+                let rect =
+                    compute_corner_thumbnail_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+                // Non-16:10 tall thumbnail (120x360)
+                let tall = CapturedImage {
+                    width: 120,
+                    height: 360,
+                    rgba: vec![200u8; 120 * 360 * 4],
+                };
+                let thumb = to_gpui_image(&tall);
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(rect.x), px(rect.y)),
+                        size(px(rect.width), px(rect.height)),
+                    ))),
+                    titlebar: None,
+                    ..Default::default()
+                };
+                let saved_for_view = saved.clone();
+                let open_task = cx.open_window(opts, move |window, cx| {
+                    cx.new(|cx| {
+                        CornerThumbView::new(
+                            theme,
+                            Catalog::load_for_locale(Some("en")),
+                            saved_for_view,
+                            (120, 360),
+                            thumb,
+                            false,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+                    cx.background_executor()
+                        .timer(Duration::from_millis(220))
+                        .await;
+                    draw_win(cx, win);
+
+                    // Hover inside pauses auto-dismiss
+                    dispatch_win(cx, win, mouse_move(rect.width * 0.5, rect.height * 0.5));
+                    let _ = handle.update(cx, |v, _, _| {
+                        assert!(v.hovered, "mouse_move inside CornerThumbView must set hovered");
+                    });
+
+                    // Click Copy button (bottom action strip)
+                    let bottom_y = rect.height - 20.0;
+                    let mut copied = false;
+                    let mut x = 80.0;
+                    while x < rect.width - 70.0 {
+                        dispatch_win(cx, win, mouse_down(MouseButton::Left, x, bottom_y));
+                        copied = handle.update(cx, |v, _, _| v.copied).unwrap();
+                        if copied {
+                            break;
+                        }
+                        x += 12.0;
+                    }
+                    assert!(copied, "Copy button must set copied=true");
+                    draw_win(cx, win);
+
+                    let clip_text = cx
+                        .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                        .unwrap_or_default();
+                    assert_eq!(clip_text, saved.display().to_string());
+
+                    // Watchdog before clicking x button at far bottom-right
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        timed_out_run.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+
+                    passed_run.set(true);
+                    dispatch_win(
+                        cx,
+                        win,
+                        mouse_down(MouseButton::Left, rect.width - 19.0, bottom_y),
+                    );
+                })
+                .detach();
+            });
+            assert!(passed.get());
+            assert!(!timed_out.get(), "clicking x on CornerThumbView must quit cleanly");
+            assert!(shot_path.exists(), "x button must keep the saved file");
+        }
+
+        // 2. Escape quits cleanly without deleting the file
+        {
+            let platform = RenkuPlatform::new_headless_software(100_000);
+            let timed_out = Rc::new(Cell::new(false));
+            let timed_out_run = timed_out.clone();
+            let saved = shot_path.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let metrics = DesktopMetrics::default();
+                let theme = HaikuTheme::light();
+                let rect =
+                    compute_corner_thumbnail_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(rect.x), px(rect.y)),
+                        size(px(rect.width), px(rect.height)),
+                    ))),
+                    titlebar: None,
+                    ..Default::default()
+                };
+                let open_task = cx.open_window(opts, move |window, cx| {
+                    cx.new(|cx| {
+                        CornerThumbView::new(
+                            theme,
+                            Catalog::load_for_locale(Some("en")),
+                            saved,
+                            (120, 360),
+                            None,
+                            false,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        timed_out_run.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+
+                    dispatch_win(cx, win, key_down("escape"));
+                })
+                .detach();
+            });
+            assert!(!timed_out.get(), "Escape on CornerThumbView must quit cleanly");
+            assert!(shot_path.exists(), "Escape must keep the saved file");
+        }
+
+        // 3. Trash button deletes/trashes the file & quits cleanly
+        {
+            let platform = RenkuPlatform::new_headless_software(100_000);
+            let timed_out = Rc::new(Cell::new(false));
+            let timed_out_run = timed_out.clone();
+            let saved = shot_path.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let metrics = DesktopMetrics::default();
+                let theme = HaikuTheme::light();
+                let rect =
+                    compute_corner_thumbnail_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(rect.x), px(rect.y)),
+                        size(px(rect.width), px(rect.height)),
+                    ))),
+                    titlebar: None,
+                    ..Default::default()
+                };
+                let open_task = cx.open_window(opts, move |window, cx| {
+                    cx.new(|cx| {
+                        CornerThumbView::new(
+                            theme,
+                            Catalog::load_for_locale(Some("en")),
+                            saved,
+                            (120, 360),
+                            None,
+                            false,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+                    cx.background_executor()
+                        .timer(Duration::from_millis(220))
+                        .await;
+                    draw_win(cx, win);
+
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        timed_out_run.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+
+                    // Trash button sits immediately left of the 22px x button + 4px gap + 8px pad
+                    let bottom_y = rect.height - 20.0;
+                    dispatch_win(
+                        cx,
+                        win,
+                        mouse_down(MouseButton::Left, rect.width - 52.0, bottom_y),
+                    );
+                })
+                .detach();
+            });
+            assert!(!timed_out.get(), "Trash on CornerThumbView must quit cleanly");
+            assert!(
+                !shot_path.exists(),
+                "Trash button must remove/trash the saved file"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn corner_thumb_video_subtitle_is_localized_and_uses_contain_fit() {
+        assert!(matches!(CORNER_THUMB_IMAGE_FIT, ObjectFit::Contain));
+        let p = Path::new("/tmp/Recording_1234.mp4");
+        assert_eq!(
+            format_video_saved_subtitle(&Catalog::load_for_locale(Some("en")), p),
+            "Saved MP4"
+        );
+        assert_eq!(
+            format_video_saved_subtitle(&Catalog::load_for_locale(Some("fr")), p),
+            "MP4 enregistré"
+        );
+        assert_eq!(
+            format_video_saved_subtitle(&Catalog::load_for_locale(Some("de")), p),
+            "MP4 gespeichert"
+        );
+        assert_eq!(
+            format_video_saved_subtitle(&Catalog::load_for_locale(Some("es")), p),
+            "MP4 guardado"
+        );
+        assert_eq!(
+            format_video_saved_subtitle(&Catalog::load_for_locale(Some("ja")), p),
+            "MP4 を保存しました"
+        );
+    }
+
+    #[test]
+    fn recording_pill_stop_button_and_escape_honor_copy_to_clipboard() {
+        // Case 1: Stop button + copy_to_clipboard=true writes saved recording path to clipboard
+        {
+            let tmp = temp_dir("rec_pill_clip_on");
+            let platform = RenkuPlatform::new_headless_software(100_000);
+            let plat_run = platform.clone();
+            let save_dir = tmp.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+
+            Application::with_platform(platform).run(move |cx| {
+                let metrics = DesktopMetrics::default();
+                let theme = HaikuTheme::light();
+                let pill_rect =
+                    compute_recording_pill_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(pill_rect.x), px(pill_rect.y)),
+                        size(px(pill_rect.width), px(pill_rect.height)),
+                    ))),
+                    titlebar: None,
+                    ..Default::default()
+                };
+                let sd = save_dir.clone();
+                let open_task = cx.open_window(opts, move |window, cx| {
+                    cx.new(|cx| {
+                        RecordingPillView::new(
+                            plat_run,
+                            metrics,
+                            theme,
+                            Catalog::load_for_locale(Some("en")),
+                            sd,
+                            Some(CaptureRect {
+                                x: 0,
+                                y: 0,
+                                w: 160,
+                                h: 120,
+                            }),
+                            false,
+                            true,
+                            None,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+
+                    cx.background_executor()
+                        .timer(Duration::from_millis(220))
+                        .await;
+
+                    let stop_x = pill_rect.width - 30.0;
+                    let stop_y = pill_rect.height * 0.5;
+                    dispatch_win(cx, win, mouse_down(MouseButton::Left, stop_x, stop_y));
+                    dispatch_win(cx, win, mouse_up(MouseButton::Left, stop_x, stop_y));
+
+                    let stopping = handle.update(cx, |v, _, _| v.stopping).unwrap();
+                    assert!(stopping, "clicking Stop must set stopping=true");
+
+                    for _ in 0..40 {
+                        let has_vid = std::fs::read_dir(&save_dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| e.ok())
+                            .any(|e| {
+                                e.file_name().to_string_lossy().starts_with("Recording_")
+                                    && e.metadata().is_ok_and(|m| m.len() > 0)
+                            });
+                        if has_vid {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(60))
+                                .await;
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                    }
+
+                    let text = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+                    let _ = tx.send(text);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            let saved_vid = std::fs::read_dir(&tmp)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("Recording_"))
+                })
+                .expect("RecordingPillView Stop button must save a Recording_* video file");
+            assert!(std::fs::metadata(&saved_vid).unwrap().len() > 0);
+            assert_eq!(
+                rx.recv().unwrap().as_deref(),
+                Some(saved_vid.display().to_string().as_str()),
+                "RecordingPillView must copy saved recording path to clipboard when copy_to_clipboard=true"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Case 2: Escape + copy_to_clipboard=false stops recording & leaves clipboard untouched
+        {
+            let tmp = temp_dir("rec_pill_clip_off");
+            let platform = RenkuPlatform::new_headless_software(100_000);
+            let plat_run = platform.clone();
+            let save_dir = tmp.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+
+            Application::with_platform(platform).run(move |cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("sentinel-clip".to_string()));
+                let metrics = DesktopMetrics::default();
+                let theme = HaikuTheme::light();
+                let pill_rect =
+                    compute_recording_pill_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(pill_rect.x), px(pill_rect.y)),
+                        size(px(pill_rect.width), px(pill_rect.height)),
+                    ))),
+                    titlebar: None,
+                    ..Default::default()
+                };
+                let sd = save_dir.clone();
+                let open_task = cx.open_window(opts, move |window, cx| {
+                    cx.new(|cx| {
+                        RecordingPillView::new(
+                            plat_run,
+                            metrics,
+                            theme,
+                            Catalog::load_for_locale(Some("en")),
+                            sd,
+                            Some(CaptureRect {
+                                x: 0,
+                                y: 0,
+                                w: 160,
+                                h: 120,
+                            }),
+                            false,
+                            false,
+                            None,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+
+                    cx.background_executor()
+                        .timer(Duration::from_millis(220))
+                        .await;
+
+                    dispatch_win(cx, win, key_down("escape"));
+                    let stopping = handle.update(cx, |v, _, _| v.stopping).unwrap();
+                    assert!(stopping, "Escape must stop recording");
+
+                    for _ in 0..40 {
+                        let has_vid = std::fs::read_dir(&save_dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| e.ok())
+                            .any(|e| {
+                                e.file_name().to_string_lossy().starts_with("Recording_")
+                                    && e.metadata().is_ok_and(|m| m.len() > 0)
+                            });
+                        if has_vid {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(60))
+                                .await;
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                    }
+
+                    let text = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+                    let _ = tx.send(text);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            let saved_vid = std::fs::read_dir(&tmp)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("Recording_"))
+                })
+                .expect("Escape must finalize and save Recording_* video file");
+            assert!(std::fs::metadata(&saved_vid).unwrap().len() > 0);
+            assert_eq!(
+                rx.recv().unwrap().as_deref(),
+                Some("sentinel-clip"),
+                "RecordingPillView must NOT overwrite clipboard when copy_to_clipboard=false"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }
