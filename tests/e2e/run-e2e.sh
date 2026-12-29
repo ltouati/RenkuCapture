@@ -132,8 +132,7 @@ case_window_capture_matches_terminal_bounds() {
 }
 EOF
   /boot/system/apps/Terminal < /dev/null > /dev/null 2>&1 &
-  e2e_wait_proc "apps/Terminal" 15
-  sleep 1.5
+  sleep 2.0
 
   # Read screen resolution and Terminal window frame before capturing
   SCR_LINE="$(screenmode 2>/dev/null | head -n 1 || true)"

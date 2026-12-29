@@ -1082,6 +1082,7 @@ impl OverlayView {
             CaptureMode::Window => self
                 .hovered_window
                 .and_then(|idx| self.windows.get(idx))
+                .or_else(|| self.windows.first())
                 .map(|w| w.rect),
             CaptureMode::Selection | CaptureMode::RecordSelection => Some(
                 logical_to_physical_rect(self.selection, self.metrics.scale_factor, phys_w, phys_h),
