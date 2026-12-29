@@ -9,9 +9,17 @@ set -euo pipefail
 CFG_DIR="/boot/home/config/settings/RenkuCapture"
 CFG_FILE="$CFG_DIR/settings.json"
 SC_FILE="/boot/home/config/settings/shortcuts_settings"
-mkdir -p "$CFG_DIR"
+TMP_ROOT="/boot/system/cache/tmp/e2e_capture"
+mkdir -p "$CFG_DIR" "$TMP_ROOT"
+
+stop_capture() {
+  hey application/x-vnd.RenkuOS-Capture quit >/dev/null 2>&1 || true
+  sleep 0.4
+  e2e_kill_app "apps/Capture" 2>/dev/null || true
+}
 
 case_cli_and_shortcuts_idempotency() {
+  stop_capture
   test -x /boot/system/apps/Capture
   /boot/system/apps/Capture --help
   /boot/system/apps/Capture --install-shortcuts
@@ -21,13 +29,14 @@ case_cli_and_shortcuts_idempotency() {
 }
 
 case_hud_options_and_window_mode() {
+  stop_capture
   /boot/system/apps/Capture --open-options --light < /dev/null > /tmp/cap_opt.log 2>&1 &
   PID=$!
   e2e_wait_proc "apps/Capture" 15
   sleep 2
   e2e_screenshot capture_hud_options_light
   kill -0 "$PID"
-  hey application/x-vnd.RenkuOS-Capture quit >/dev/null 2>&1 || e2e_kill_app "apps/Capture"
+  stop_capture
   wait "$PID" 2>/dev/null || true
 
   /boot/system/apps/Terminal < /dev/null > /dev/null 2>&1 &
@@ -38,16 +47,24 @@ case_hud_options_and_window_mode() {
   sleep 2
   e2e_screenshot capture_window_dark_fr
   kill -0 "$PID"
-  hey application/x-vnd.RenkuOS-Capture quit >/dev/null 2>&1 || e2e_kill_app "apps/Capture"
+  stop_capture
   wait "$PID" 2>/dev/null || true
   e2e_kill_app "apps/Terminal"
 }
 
 case_selection_crop_png_ihdr_and_clipboard() {
-  CUSTOM_OUT="/tmp/e2e_cap_custom"
+  stop_capture
+  CUSTOM_OUT="$TMP_ROOT/custom_sel"
   rm -rf "$CUSTOM_OUT" && mkdir -p "$CUSTOM_OUT"
   cat > "$CFG_FILE" <<EOF
-{"save_dir":"$CUSTOM_OUT","timer_seconds":0,"include_cursor":false,"copy_to_clipboard":true,"remember_selection":true,"last_selection":[100,80,320,200]}
+{
+  "save_dir": "$CUSTOM_OUT",
+  "timer_seconds": 0,
+  "include_cursor": false,
+  "copy_to_clipboard": true,
+  "remember_selection": true,
+  "last_selection": [100, 80, 320, 200]
+}
 EOF
   clipboard -c >/dev/null 2>&1 || true
   /boot/system/apps/Capture --mode selection --capture-now < /dev/null > /tmp/cap_sel.log 2>&1 &
@@ -63,15 +80,22 @@ EOF
   echo "$PNG_HEX" | grep -qi "^89504e470d0a1a0a"
   echo "$PNG_HEX" | grep -qi "00000140000000c8"
   clipboard -p 2>/dev/null | grep -q "$FOUND_SEL"
-  hey application/x-vnd.RenkuOS-Capture quit >/dev/null 2>&1 || e2e_kill_app "apps/Capture"
+  stop_capture
   wait "$PID" 2>/dev/null || true
 }
 
 case_timer_countdown_3s() {
-  TIMER_OUT="/tmp/e2e_cap_timer"
+  stop_capture
+  TIMER_OUT="$TMP_ROOT/timer_out"
   rm -rf "$TIMER_OUT" && mkdir -p "$TIMER_OUT"
   cat > "$CFG_FILE" <<EOF
-{"save_dir":"$TIMER_OUT","timer_seconds":3,"include_cursor":false,"copy_to_clipboard":false,"remember_selection":false,"last_selection":null}
+{
+  "save_dir": "$TIMER_OUT",
+  "timer_seconds": 3,
+  "include_cursor": false,
+  "copy_to_clipboard": false,
+  "remember_selection": false
+}
 EOF
   /boot/system/apps/Capture --capture-now < /dev/null > /tmp/cap_timer.log 2>&1 &
   PID=$!
@@ -84,33 +108,41 @@ EOF
     sleep 0.5
   done
   test -n "$FOUND_TMR"
-  hey application/x-vnd.RenkuOS-Capture quit >/dev/null 2>&1 || e2e_kill_app "apps/Capture"
+  stop_capture
   wait "$PID" 2>/dev/null || true
 }
 
 case_portion_video_recording() {
-  CUSTOM_OUT="/tmp/e2e_cap_custom"
-  mkdir -p "$CUSTOM_OUT"
-  rm -f "$CUSTOM_OUT"/Recording_*
+  stop_capture
+  REC_OUT="$TMP_ROOT/rec_out"
+  rm -rf "$REC_OUT" && mkdir -p "$REC_OUT"
   cat > "$CFG_FILE" <<EOF
-{"save_dir":"$CUSTOM_OUT","timer_seconds":0,"include_cursor":false,"copy_to_clipboard":false,"remember_selection":true,"last_selection":[60,60,320,240]}
+{
+  "save_dir": "$REC_OUT",
+  "timer_seconds": 0,
+  "include_cursor": false,
+  "copy_to_clipboard": false,
+  "remember_selection": true,
+  "last_selection": [60, 60, 320, 240]
+}
 EOF
   /boot/system/apps/Capture --mode record-portion --record-seconds 2 < /dev/null > /tmp/cap_rec.log 2>&1 &
   PID=$!
   VID=""
   for _ in $(seq 1 30); do
-    VID="$(ls -1 "$CUSTOM_OUT"/Recording_* 2>/dev/null | head -n 1 || true)"
+    VID="$(ls -1 "$REC_OUT"/Recording_* 2>/dev/null | head -n 1 || true)"
     [ -n "$VID" ] && [ -s "$VID" ] && break
     sleep 0.5
   done
   test -n "$VID"
   VID_HDR="$(od -An -tx1 -N12 "$VID" | tr -d ' \n')"
   echo "$VID_HDR" | grep -qiE "^52494646.{8}41564920|^.{8}66747970"
-  e2e_kill_app "apps/Capture"
+  stop_capture
   wait "$PID" 2>/dev/null || true
 }
 
 case_corner_thumbnail_auto_dismiss_30s() {
+  stop_capture
   rm -f "$CFG_FILE" /boot/home/Desktop/Screenshot_*.png
   /boot/system/apps/Capture --capture-now < /dev/null > /tmp/cap_now.log 2>&1 &
   PID=$!
