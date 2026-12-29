@@ -245,12 +245,14 @@ pub fn physical_to_logical_rect(rect: CaptureRect, scale_factor: f32) -> Capture
     }
 }
 
-/// Floating borderless window flags with native `app_server` drop shadow.
+/// Floating borderless window flags with per-pixel alpha transparency so
+/// rounded HUD bars, popovers, corner thumbnails, and recording pills never
+/// show opaque black corner triangles or square OS borders.
 pub const fn floating_hud_window_flags() -> renku_window::WindowFlags {
     renku_window::WindowFlags(
         renku_window::WindowFlags::BORDERLESS.0
             | renku_window::WindowFlags::FLOATING.0
-            | renku_window::WindowFlags::SHADOW.0
+            | renku_window::WindowFlags::TRANSPARENT.0
             | renku_window::WindowFlags::ALL_WORKSPACES.0,
     )
 }
@@ -349,5 +351,18 @@ mod tests {
             }
         );
         assert_eq!(physical_to_logical_rect(phys, 2.0), logical);
+    }
+
+    #[test]
+    fn floating_hud_windows_request_per_pixel_transparency_without_square_border() {
+        let flags = floating_hud_window_flags();
+        assert_ne!(flags.0 & renku_window::WindowFlags::BORDERLESS.0, 0);
+        assert_ne!(flags.0 & renku_window::WindowFlags::FLOATING.0, 0);
+        assert_ne!(flags.0 & renku_window::WindowFlags::TRANSPARENT.0, 0);
+        assert_ne!(flags.0 & renku_window::WindowFlags::ALL_WORKSPACES.0, 0);
+        assert!(!flags.uses_bordered_shadow_look());
+
+        let overlay = fullscreen_overlay_window_flags();
+        assert_eq!(overlay.0 & renku_window::WindowFlags::TRANSPARENT.0, 0);
     }
 }

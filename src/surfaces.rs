@@ -645,9 +645,9 @@ impl Render for RecordingPillView {
             rgba(0xf9fafbf6)
         };
         let border = if self.theme.is_dark() {
-            rgba(0xffffff26)
+            rgba(0xffffff2c)
         } else {
-            rgba(0x00000022)
+            rgba(0x00000033)
         };
         let text = rgb(self.theme.panel_text);
 
@@ -729,9 +729,9 @@ pub fn render_options_card(
         rgba(0xfbfcfdf8)
     };
     let border = if theme.is_dark() {
-        rgba(0xffffff26)
+        rgba(0xffffff2c)
     } else {
-        rgba(0x00000020)
+        rgba(0x00000033)
     };
     let sep = if theme.is_dark() {
         rgba(0xffffff18)

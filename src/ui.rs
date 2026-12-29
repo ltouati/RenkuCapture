@@ -235,9 +235,9 @@ fn render_hud_bar_strip(
         rgba(0xf9fafbf6)
     };
     let border = if theme.is_dark() {
-        rgba(0xffffff26)
+        rgba(0xffffff2c)
     } else {
-        rgba(0x00000020)
+        rgba(0x00000033)
     };
     let sep = if theme.is_dark() {
         rgba(0xffffff20)
