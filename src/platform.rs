@@ -67,6 +67,12 @@ mod haiku_ffi {
             required_mods: u32,
             forbidden_mods: u32,
         ) -> i32;
+        fn renku_capture_install_stop_filter() -> i32;
+        fn renku_capture_poll_stop_request() -> i32;
+        fn renku_capture_send_stop_ipc() -> i32;
+        fn renku_capture_show_tray_indicator() -> i32;
+        fn renku_capture_hide_tray_indicator() -> i32;
+        fn renku_capture_has_tray_indicator() -> i32;
     }
 
     pub fn screen_size() -> (u32, u32) {
@@ -108,6 +114,36 @@ mod haiku_ffi {
     pub fn set_app_windows_hidden(hidden: bool) {
         // SAFETY: Synchronous C++ bridge call locking each BWindow with a bounded timeout.
         let _ = unsafe { renku_capture_set_app_windows_hidden(i32::from(hidden)) };
+    }
+
+    pub fn install_stop_recording_filter() -> bool {
+        // SAFETY: Installs a BMessageFilter on `be_app` under lock with a bounded timeout.
+        unsafe { renku_capture_install_stop_filter() == 0 }
+    }
+
+    pub fn poll_stop_recording_ipc() -> bool {
+        // SAFETY: Lock-free atomic exchange on `gStopRecordingRequested`.
+        unsafe { renku_capture_poll_stop_request() != 0 }
+    }
+
+    pub fn send_stop_recording_ipc() -> bool {
+        // SAFETY: Sends a `BMessage('RCst')` via `BMessenger` to running Capture app.
+        unsafe { renku_capture_send_stop_ipc() == 0 }
+    }
+
+    pub fn show_recording_tray_indicator() -> bool {
+        // SAFETY: Registers CaptureTray Deskbar replicant via `BDeskbar::AddItem`.
+        unsafe { renku_capture_show_tray_indicator() == 0 }
+    }
+
+    pub fn hide_recording_tray_indicator() {
+        // SAFETY: Removes CaptureTray Deskbar replicant via `BDeskbar::RemoveItem`.
+        let _ = unsafe { renku_capture_hide_tray_indicator() };
+    }
+
+    pub fn has_recording_tray_indicator() -> bool {
+        // SAFETY: Queries `BDeskbar::HasItem("RenkuCaptureTray")`.
+        unsafe { renku_capture_has_tray_indicator() != 0 }
     }
 
     pub fn install_global_shortcut(
@@ -252,6 +288,84 @@ pub fn list_windows() -> Vec<WindowCandidate> {
                 },
             },
         ]
+    }
+}
+
+#[cfg(not(target_os = "haiku"))]
+static HOST_STOP_IPC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn install_stop_recording_filter() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::install_stop_recording_filter()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        HOST_STOP_IPC.store(false, std::sync::atomic::Ordering::Release);
+        true
+    }
+}
+
+pub fn poll_stop_recording_ipc() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::poll_stop_recording_ipc()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        HOST_STOP_IPC.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+pub fn trigger_stop_recording_ipc() {
+    #[cfg(target_os = "haiku")]
+    {
+        let _ = haiku_ffi::send_stop_recording_ipc();
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        HOST_STOP_IPC.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn send_stop_recording_ipc() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::send_stop_recording_ipc()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        HOST_STOP_IPC.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+}
+
+pub fn show_recording_tray_indicator() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::show_recording_tray_indicator()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn hide_recording_tray_indicator() {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::hide_recording_tray_indicator();
+    }
+}
+
+pub fn has_recording_tray_indicator() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        haiku_ffi::has_recording_tray_indicator()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
     }
 }
 

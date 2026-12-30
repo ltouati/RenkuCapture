@@ -52,6 +52,13 @@ jobs:
           command: cargo test --locked --target x86_64-unknown-linux-gnu
           title: Rust Tests (RenkuCapture)
 
+      - name: Run C++ Deskbar tray logic tests (ASan/UBSan)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-multichar \
+            -fsanitize=address,undefined -Icpp cpp/capture_tray_logic_test.cpp \
+            -o /tmp/capture_tray_logic_test
+          /tmp/capture_tray_logic_test
+
       - name: Run Clippy (-D warnings)
         run: cargo clippy --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 

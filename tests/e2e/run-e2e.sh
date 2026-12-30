@@ -256,6 +256,61 @@ EOF
   wait "$PID" 2>/dev/null || true
 }
 
+case_recording_deskbar_tray_indicator_and_stop_ipc() {
+  stop_capture
+  test -f /boot/system/add-ons/RenkuCapture/CaptureTray
+  TRAY_OUT="$TMP_ROOT/tray_rec_out"
+  rm -rf "$TRAY_OUT" && mkdir -p "$TRAY_OUT"
+  cat > "$CFG_FILE" <<EOF
+{
+  "save_dir": "$TRAY_OUT",
+  "timer_seconds": 0,
+  "include_cursor": false,
+  "copy_to_clipboard": false,
+  "remember_selection": false
+}
+EOF
+  /boot/system/apps/Capture --mode record --capture-now < /dev/null > /tmp/cap_tray.log 2>&1 &
+  PID=$!
+  TRAY_UP=0
+  for _ in $(seq 1 30); do
+    if /boot/system/apps/Capture --has-tray; then
+      TRAY_UP=1
+      break
+    fi
+    sleep 0.3
+  done
+  test "$TRAY_UP" -eq 1
+  sleep 0.5
+  # Recording backing window must stay hidden (no floating pill over the video)
+  hey application/x-vnd.RenkuOS-Capture get Hidden of Window 0 | grep -q TRUE
+  e2e_screenshot capture_recording_deskbar_tray
+
+  # Send 'RCst' stop IPC (same message sent when clicking the Deskbar tray indicator)
+  /boot/system/apps/Capture --stop-recording
+  TRAY_GONE=0
+  for _ in $(seq 1 25); do
+    if ! /boot/system/apps/Capture --has-tray; then
+      TRAY_GONE=1
+      break
+    fi
+    sleep 0.3
+  done
+  test "$TRAY_GONE" -eq 1
+
+  VID=""
+  for _ in $(seq 1 30); do
+    VID="$(ls -1 "$TRAY_OUT"/Recording_* 2>/dev/null | head -n 1 || true)"
+    [ -n "$VID" ] && [ -s "$VID" ] && break
+    sleep 0.5
+  done
+  test -n "$VID"
+  VID_HDR="$(od -An -tx1 -N12 "$VID" | tr -d ' \n')"
+  echo "$VID_HDR" | grep -qiE "^52494646.{8}41564920|^.{8}66747970"
+  stop_capture
+  wait "$PID" 2>/dev/null || true
+}
+
 case_corner_thumbnail_auto_dismiss_30s() {
   stop_capture
   rm -f "$CFG_FILE" /boot/home/Desktop/Screenshot_*.png
@@ -289,4 +344,5 @@ e2e_run "3-second timer countdown & settings.json round-trip" case_timer_countdo
 e2e_run "Window capture (--mode window --capture-now) matches Terminal bounds" case_window_capture_matches_terminal_bounds
 e2e_run "Full-screen video recording (--mode record --record-seconds 2) & clipboard copy" case_fullscreen_video_recording
 e2e_run "Portion video recording (--record-seconds 2) RIFF/AVI or MP4 header" case_portion_video_recording
+e2e_run "Deskbar tray recording indicator (--has-tray, hidden HUD, --stop-recording IPC)" case_recording_deskbar_tray_indicator_and_stop_ipc
 e2e_run "Corner thumbnail screenshot & 30-second auto-dismiss" case_corner_thumbnail_auto_dismiss_30s

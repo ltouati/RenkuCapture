@@ -1,16 +1,22 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#include "capture_tray_logic.h"
+
 #include <Application.h>
 #include <Bitmap.h>
+#include <Deskbar.h>
 #include <Directory.h>
 #include <Entry.h>
 #include <InterfaceDefs.h>
 #include <Message.h>
+#include <MessageFilter.h>
+#include <Messenger.h>
 #include <OS.h>
 #include <Rect.h>
 #include <Screen.h>
 #include <Window.h>
+#include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
@@ -539,6 +545,116 @@ int32_t renku_capture_install_shortcut(
         return 0;
     } catch (...) {
         return -4;
+    }
+}
+
+namespace {
+
+std::atomic<bool> gStopRecordingRequested{false};
+std::atomic<bool> gStopFilterInstalled{false};
+
+class CaptureStopFilter : public BMessageFilter {
+public:
+    CaptureStopFilter()
+        : BMessageFilter(capture_tray::kMsgStopRecording)
+    {
+    }
+
+    filter_result Filter(BMessage* /*message*/, BHandler** /*target*/) override
+    {
+        gStopRecordingRequested.store(true, std::memory_order_release);
+        return B_SKIP_MESSAGE;
+    }
+};
+
+} // namespace
+
+int32_t renku_capture_install_stop_filter() noexcept {
+    try {
+        gStopRecordingRequested.store(false, std::memory_order_release);
+        if (gStopFilterInstalled.load(std::memory_order_acquire))
+            return 0;
+        if (!be_app)
+            return -1;
+        if (be_app->LockWithTimeout(250000) != B_OK)
+            return -2;
+        if (!gStopFilterInstalled.exchange(true, std::memory_order_acq_rel)) {
+            CaptureStopFilter* filter = new (std::nothrow) CaptureStopFilter();
+            if (filter) {
+                be_app->AddCommonFilter(filter);
+            } else {
+                gStopFilterInstalled.store(false, std::memory_order_release);
+                be_app->Unlock();
+                return -3;
+            }
+        }
+        be_app->Unlock();
+        return 0;
+    } catch (...) {
+        return -4;
+    }
+}
+
+int32_t renku_capture_poll_stop_request() noexcept {
+    return gStopRecordingRequested.exchange(false, std::memory_order_acq_rel) ? 1 : 0;
+}
+
+int32_t renku_capture_send_stop_ipc() noexcept {
+    try {
+        BMessenger target(capture_tray::kCaptureAppSignature);
+        if (!target.IsValid())
+            return -1;
+        BMessage msg(capture_tray::kMsgStopRecording);
+        return target.SendMessage(&msg) == B_OK ? 0 : -2;
+    } catch (...) {
+        return -3;
+    }
+}
+
+int32_t renku_capture_show_tray_indicator() noexcept {
+    try {
+        BDeskbar deskbar;
+        if (!deskbar.IsRunning())
+            return -1;
+        deskbar.RemoveItem(capture_tray::kTrayItemName);
+
+        const char* overridePath = getenv("RENKU_CAPTURE_TRAY_PATH");
+        const char* addonPath = (overridePath && overridePath[0] != '\0')
+            ? overridePath : capture_tray::kTrayAddonPath;
+        entry_ref ref;
+        if (get_ref_for_path(addonPath, &ref) != B_OK)
+            return -2;
+        BEntry entry(&ref, true);
+        if (!entry.Exists())
+            return -3;
+
+        status_t st = deskbar.AddItem(&ref);
+        return st == B_OK ? 0 : -4;
+    } catch (...) {
+        return -5;
+    }
+}
+
+int32_t renku_capture_hide_tray_indicator() noexcept {
+    try {
+        BDeskbar deskbar;
+        if (!deskbar.IsRunning())
+            return 0;
+        deskbar.RemoveItem(capture_tray::kTrayItemName);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+int32_t renku_capture_has_tray_indicator() noexcept {
+    try {
+        BDeskbar deskbar;
+        if (!deskbar.IsRunning())
+            return 0;
+        return deskbar.HasItem(capture_tray::kTrayItemName) ? 1 : 0;
+    } catch (...) {
+        return 0;
     }
 }
 

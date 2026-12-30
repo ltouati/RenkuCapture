@@ -16,6 +16,7 @@ fi
 HAIKU_BUILD="${HAIKU_BUILD:-$ROOT_DIR/../haiku-nvmm/generated.x86_64}"
 TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 BINARY="${BINARY:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-capture}"
+TRAY_ADDON="${TRAY_ADDON:-$ROOT_DIR/target/x86_64-unknown-haiku/release/CaptureTray}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 PACKAGE_TOOL="${PACKAGE_TOOL:-}"
 
@@ -38,6 +39,19 @@ if [[ ! -f "$BINARY" ]]; then
   echo "Error: binary not found at $BINARY." >&2
   exit 1
 fi
+if [[ ! -f "$TRAY_ADDON" ]]; then
+  echo "Error: Deskbar tray add-on not found at $TRAY_ADDON." >&2
+  exit 1
+fi
+if command -v readelf >/dev/null 2>&1; then
+  TRAY_SYMS="$(readelf -Ws --dyn-syms "$TRAY_ADDON")"
+  for sym in instantiate_deskbar_item _ZN15CaptureTrayView11InstantiateEP8BMessage; do
+    if ! grep -Fq "$sym" <<<"$TRAY_SYMS"; then
+      echo "Error: $TRAY_ADDON is missing required exported Deskbar symbol '$sym'" >&2
+      exit 1
+    fi
+  done
+fi
 if command -v readelf >/dev/null 2>&1; then
   RELOCS="$(readelf -rW "$BINARY")"
   if grep -Fq "R_X86_64_TPOFF" <<<"$RELOCS"; then
@@ -49,12 +63,15 @@ fi
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
-mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/bin" "$STAGE_DIR/boot/post-install" "$STAGE_DIR/data/licenses" \
+mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/add-ons/RenkuCapture" "$STAGE_DIR/bin" \
+  "$STAGE_DIR/boot/post-install" "$STAGE_DIR/data/licenses" \
   "$STAGE_DIR/data/deskbar/menu/Applications" \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Capture" "$OUT_DIR"
 
 cp "$BINARY" "$STAGE_DIR/apps/Capture"
 chmod 0755 "$STAGE_DIR/apps/Capture"
+cp "$TRAY_ADDON" "$STAGE_DIR/add-ons/RenkuCapture/CaptureTray"
+chmod 0755 "$STAGE_DIR/add-ons/RenkuCapture/CaptureTray"
 cp "$ROOT_DIR/packaging/renku_capture_post_install.sh" "$STAGE_DIR/boot/post-install/renku_capture_post_install.sh"
 chmod 0755 "$STAGE_DIR/boot/post-install/renku_capture_post_install.sh"
 
@@ -70,11 +87,21 @@ if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
   [[ -x "$RESATTR_TOOL" ]] && "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/Capture" "$RSRC_TMP"
   [[ -x "$SETTYPE_TOOL" ]] && "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/Capture"
   rm -f "$RSRC_TMP"
+
+  TRAY_RSRC="$STAGE_DIR/CaptureTray.rsrc"
+  "$RC_TOOL" -o "$TRAY_RSRC" "$ROOT_DIR/packaging/CaptureTray.rdef"
+  "$XRES_TOOL" -o "$STAGE_DIR/add-ons/RenkuCapture/CaptureTray" "$TRAY_RSRC"
+  [[ -x "$RESATTR_TOOL" ]] && "$RESATTR_TOOL" -O -o "$STAGE_DIR/add-ons/RenkuCapture/CaptureTray" "$TRAY_RSRC"
+  [[ -x "$SETTYPE_TOOL" ]] && "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/add-ons/RenkuCapture/CaptureTray"
+  rm -f "$TRAY_RSRC"
 else
   python3 "$ROOT_DIR/scripts/embed-rdef.py" --require-bfs-attrs "$STAGE_DIR/apps/Capture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" --require-bfs-attrs "$STAGE_DIR/add-ons/RenkuCapture/CaptureTray" "$ROOT_DIR/packaging/CaptureTray.rdef"
 fi
 python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/Capture" \
   "application/x-vnd.RenkuOS-Capture" "$ROOT_DIR/packaging/RenkuCapture.rdef"
+python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/add-ons/RenkuCapture/CaptureTray" \
+  "application/x-vnd.RenkuOS-CaptureTray" "$ROOT_DIR/packaging/CaptureTray.rdef"
 
 ln -sf "../apps/Capture" "$STAGE_DIR/bin/renku-capture"
 ln -sf "../../../../apps/Capture" "$STAGE_DIR/data/deskbar/menu/Applications/Capture"
@@ -96,6 +123,7 @@ done
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
   "apps/Capture" \
+  "add-ons/RenkuCapture/CaptureTray" \
   "bin/renku-capture" \
   "boot/post-install/renku_capture_post_install.sh" \
   "data/deskbar/menu/Applications/Capture" \

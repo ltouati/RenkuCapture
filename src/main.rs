@@ -11,7 +11,9 @@ use gpui::Application;
 use gpui_renku::RenkuPlatform;
 use renku_capture::capture::CaptureMode;
 use renku_capture::i18n::{APP_SIGNATURE, Catalog};
-use renku_capture::platform::query_desktop_metrics;
+use renku_capture::platform::{
+    has_recording_tray_indicator, query_desktop_metrics, send_stop_recording_ipc,
+};
 use renku_capture::settings::CaptureSettings;
 use renku_capture::shortcuts::install_capture_shortcuts;
 use renku_kit::HaikuTheme;
@@ -24,6 +26,8 @@ fn print_help() {
     println!("  --mode <screen|window|selection|record|record-portion>  Initial capture mode");
     println!("  --capture-now                                           Trigger capture immediately");
     println!("  --record-seconds <N>                                    Record for N seconds then finalize");
+    println!("  --stop-recording                                        Stop an active recording via IPC");
+    println!("  --has-tray                                              Exit 0 if Deskbar recording indicator is active");
     println!("  --open-options                                          Open Options popover on launch");
     println!("  --install-shortcuts                                     Register PrintScreen & Ctrl+Shift+5");
     println!("  --dark / --light                                        Force Dark or Light theme");
@@ -37,6 +41,8 @@ fn main() -> ExitCode {
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
     let mut do_install_shortcuts = false;
+    let mut do_stop_recording = false;
+    let mut do_has_tray = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -46,6 +52,8 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--install-shortcuts" => do_install_shortcuts = true,
+            "--stop-recording" => do_stop_recording = true,
+            "--has-tray" => do_has_tray = true,
             "--capture-now" => auto_action = AutoAction::CaptureNow,
             "--open-options" => auto_action = AutoAction::OpenOptions,
             "--record-seconds" => {
@@ -71,6 +79,22 @@ fn main() -> ExitCode {
         }
     }
 
+    if do_has_tray {
+        return if has_recording_tray_indicator() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    if do_stop_recording {
+        return if send_stop_recording_ipc() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
     if do_install_shortcuts {
         return match install_capture_shortcuts() {
             Ok(msgs) => {
@@ -84,6 +108,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+
+    // If a screen recording is already active in Deskbar, re-invoking Capture
+    // (e.g. pressing the capture shortcut again) cleanly stops it.
+    if has_recording_tray_indicator() && send_stop_recording_ipc() {
+        return ExitCode::SUCCESS;
     }
 
     let catalog = Catalog::load_for_locale(locale_override.as_deref());
