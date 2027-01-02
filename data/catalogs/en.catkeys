@@ -18,9 +18,14 @@ None	Capture		None
 10 Seconds	Capture		10 Seconds
 Show Mouse Pointer	Capture		Show Mouse Pointer
 Remember Last Selection	Capture		Remember Last Selection
-Copy to Clipboard	Capture		Copy to Clipboard
-Copy	Capture		Copy
+Copy File Path	Capture		Copy File Path
+Copy Path	Capture		Copy Path
 Copied!	Capture		Copied!
 Trash	Capture		Trash
 Click to capture	Capture		Click to capture
 Saved {ext}	Capture		Saved {ext}
+Choose Save Folder	Capture		Choose Save Folder
+Capture Failed	Capture		Capture Failed
+Recording Failed	Capture		Recording Failed
+Could not save capture.	Capture		Could not save capture.
+Close	Capture		Close

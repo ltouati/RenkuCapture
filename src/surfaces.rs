@@ -11,16 +11,17 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, Window,
-    WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, rgba, size,
+    InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, RenderImage,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, Window, WindowBounds,
+    WindowKind, WindowOptions, div, img, point, px, rgb, rgba, size,
 };
 use gpui_renku::RenkuPlatform;
 use image::{ImageBuffer, Rgba};
 use renku_capture::capture::{CaptureRect, CapturedImage, TimerDelay, VideoRecorder};
 use renku_capture::hud_layout::{
-    DesktopMetrics, compute_corner_thumbnail_rect, compute_recording_pill_rect,
-    floating_hud_window_flags, ui_scale_for_font,
+    DesktopMetrics, compute_corner_thumbnail_rect, compute_error_toast_rect,
+    compute_recording_pill_rect, compute_recording_pill_style, floating_hud_window_flags,
+    ui_scale_for_font,
 };
 use renku_capture::i18n::Catalog;
 use renku_capture::platform::{
@@ -38,6 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CORNER_THUMB_TTL: Duration = Duration::from_secs(30);
+const ERROR_TOAST_TTL: Duration = Duration::from_secs(8);
 const CORNER_THUMB_IMAGE_FIT: ObjectFit = ObjectFit::Contain;
 const RECORD_FPS: u32 = 10;
 
@@ -48,6 +50,27 @@ fn format_video_saved_subtitle(catalog: &Catalog, saved_path: &Path) -> String {
         .unwrap_or("mp4")
         .to_ascii_uppercase();
     catalog.tr("Saved {ext}").replace("{ext}", &ext)
+}
+
+fn format_error_detail(catalog: &Catalog, raw: &str) -> String {
+    let cleaned: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        return catalog.tr("Could not save capture.").to_string();
+    }
+    const MAX_CHARS: usize = 120;
+    if cleaned.chars().count() > MAX_CHARS {
+        let mut out: String = cleaned.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    } else {
+        cleaned
+    }
 }
 
 /// Wall-clock auto-dismiss accumulator that pauses cleanly while hovered
@@ -262,7 +285,7 @@ impl Render for CornerThumbView {
         let copy_label: SharedString = if self.copied {
             self.catalog.tr("Copied!").to_string().into()
         } else {
-            self.catalog.tr("Copy").to_string().into()
+            self.catalog.tr("Copy Path").to_string().into()
         };
         let trash_label: SharedString = self.catalog.tr("Trash").to_string().into();
         let subtitle: SharedString = if self.is_video {
@@ -304,14 +327,10 @@ impl Render for CornerThumbView {
                     .overflow_hidden()
                     .bg(rgb(0x111419))
                     .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            open_captured_file(&this.saved_path);
-                            this.dismiss_and_quit(window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        open_captured_file(&this.saved_path);
+                        this.dismiss_and_quit(window, cx);
+                    }))
                     .when_some(self.thumbnail.clone(), |el, thumb| {
                         el.child(
                             img(thumb)
@@ -362,17 +381,13 @@ impl Render for CornerThumbView {
                                     .text_color(text)
                                     .whitespace_nowrap()
                                     .child(copy_label)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                this.saved_path.display().to_string(),
-                                            ));
-                                            this.copied = true;
-                                            cx.notify();
-                                        }),
-                                    ),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            this.saved_path.display().to_string(),
+                                        ));
+                                        this.copied = true;
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 div()
@@ -387,14 +402,10 @@ impl Render for CornerThumbView {
                                     .text_color(rgb(0xe05252))
                                     .whitespace_nowrap()
                                     .child(trash_label)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            let _ = move_to_trash(&this.saved_path);
-                                            this.dismiss_and_quit(window, cx);
-                                        }),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let _ = move_to_trash(&this.saved_path);
+                                        this.dismiss_and_quit(window, cx);
+                                    })),
                             )
                             .child(
                                 div()
@@ -410,13 +421,9 @@ impl Render for CornerThumbView {
                                     .text_size(px((self.theme.plain_font_size * 0.92).round().max(11.0)))
                                     .text_color(sub)
                                     .child("×")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.dismiss_and_quit(window, cx);
-                                        }),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_and_quit(window, cx);
+                                    })),
                             ),
                     ),
             )
@@ -424,6 +431,230 @@ impl Render for CornerThumbView {
                 "corner-thumb-enter",
                 Transition::move_edge(Edge::Bottom, 16.0).combined(Transition::opacity_from(0.5)),
                 Motion::ease_out(ms(200)),
+            )
+    }
+}
+
+/// Floating bottom-right error notification shown whenever still capture,
+/// file persistence, or video encoding fails so Capture never quits silently.
+pub struct ErrorToastView {
+    focus_handle: FocusHandle,
+    theme: HaikuTheme,
+    catalog: Catalog,
+    is_video: bool,
+    detail: String,
+    hovered: bool,
+    _dismiss_task: Task<()>,
+}
+
+impl ErrorToastView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        platform: &Rc<RenkuPlatform>,
+        metrics: DesktopMetrics,
+        theme: HaikuTheme,
+        catalog: Catalog,
+        is_video: bool,
+        detail: String,
+        close_after: Option<AnyWindowHandle>,
+        cx: &mut App,
+    ) {
+        let rect = compute_error_toast_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(rect.x), px(rect.y)),
+                size(px(rect.width), px(rect.height)),
+            ))),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        let open_task = platform.open_window_with_flags(
+            floating_hud_window_flags(),
+            options,
+            cx,
+            move |window, cx| {
+                cx.new(|cx| Self::new(theme, catalog, is_video, detail, window, cx))
+            },
+        );
+        cx.spawn(async move |cx| {
+            let _ = open_task.await;
+            if let Some(old) = close_after {
+                cx.update(|cx| {
+                    let _ = old.update(cx, |_, w, _| w.remove_window());
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn new(
+        theme: HaikuTheme,
+        catalog: Catalog,
+        is_video: bool,
+        detail: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let dismiss_task = cx.spawn_in(window, async move |this, cx| {
+            let mut tracker = AutoDismissTracker::new(ERROR_TOAST_TTL);
+            let step = Duration::from_millis(250);
+            let mut last_tick = Instant::now();
+            loop {
+                cx.background_executor().timer(step).await;
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                let still_hovered = this
+                    .read_with(cx, |view, _| view.hovered)
+                    .unwrap_or(false);
+                if tracker.advance(dt, still_hovered) {
+                    break;
+                }
+            }
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.dismiss_and_quit(window, cx);
+            });
+        });
+        Self {
+            focus_handle,
+            theme,
+            catalog,
+            is_video,
+            detail,
+            hovered: false,
+            _dismiss_task: dismiss_task,
+        }
+    }
+
+    fn dismiss_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.remove_window();
+        cx.quit();
+    }
+}
+
+impl Render for ErrorToastView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let surface = if self.theme.is_dark() {
+            rgba(0x231d20f6)
+        } else {
+            rgba(0xfef7f7f8)
+        };
+        let border = if self.theme.is_dark() {
+            rgba(0xf8717155)
+        } else {
+            rgba(0xd9302544)
+        };
+        let text = rgb(self.theme.panel_text);
+        let sub = if self.theme.is_dark() {
+            rgb(0xc5b8bc)
+        } else {
+            rgb(0x5b4a4d)
+        };
+        let btn_bg = if self.theme.is_dark() {
+            rgba(0xffffff18)
+        } else {
+            rgba(0x0000000e)
+        };
+        let btn_hover = if self.theme.is_dark() {
+            rgba(0xffffff28)
+        } else {
+            rgba(0x00000018)
+        };
+
+        let title: SharedString = if self.is_video {
+            self.catalog.tr("Recording Failed").to_string().into()
+        } else {
+            self.catalog.tr("Capture Failed").to_string().into()
+        };
+        let detail: SharedString = format_error_detail(&self.catalog, &self.detail).into();
+        let close_label: SharedString = self.catalog.tr("Close").to_string().into();
+
+        let scale = ui_scale_for_font(self.theme.plain_font_size);
+        let pad = (12.0 * scale).round();
+        let gap = (6.0 * scale).round();
+        let dot = (9.0 * scale).round();
+
+        div()
+            .id("error-toast-root")
+            .track_focus(&self.focus_handle)
+            .on_hover(cx.listener(|this, hovered, _, _| {
+                this.hovered = *hovered;
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" || ev.keystroke.key == "enter" {
+                    this.dismiss_and_quit(window, cx);
+                }
+            }))
+            .w_full()
+            .h_full()
+            .p(px(pad))
+            .rounded(px((12.0 * scale).round()))
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(gap))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px((8.0 * scale).round()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px((7.0 * scale).round()))
+                            .child(div().w(px(dot)).h(px(dot)).rounded(px(99.0)).bg(rgb(0xd93025)))
+                            .child(
+                                div()
+                                    .text_size(px(
+                                        (self.theme.plain_font_size * 1.02).round().max(12.0),
+                                    ))
+                                    .text_color(text)
+                                    .whitespace_nowrap()
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("error-toast-close-btn")
+                            .flex_shrink_0()
+                            .px(px((9.0 * scale).round()))
+                            .py(px((3.0 * scale).round()))
+                            .rounded(px((6.0 * scale).round()))
+                            .bg(btn_bg)
+                            .hover(|s| s.bg(btn_hover))
+                            .cursor_pointer()
+                            .text_size(px(
+                                (self.theme.plain_font_size * 0.88).round().max(11.0),
+                            ))
+                            .text_color(text)
+                            .whitespace_nowrap()
+                            .child(close_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_and_quit(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px((self.theme.plain_font_size * 0.88).round().max(11.0)))
+                    .text_color(sub)
+                    .overflow_hidden()
+                    .child(detail),
+            )
+            .with_appear_transition(
+                "error-toast-enter",
+                Transition::move_edge(Edge::Bottom, 14.0).combined(Transition::opacity_from(0.5)),
+                Motion::ease_out(ms(180)),
             )
     }
 }
@@ -585,7 +816,6 @@ impl RecordingPillView {
             focus_handle.focus(window, cx);
         }
         let pill_window: AnyWindowHandle = window.window_handle();
-        let _ = std::fs::create_dir_all(&save_dir);
         let stem = timestamp_stem("Recording");
         let stop_flag = Arc::new(AtomicBool::new(false));
         let bg_stop = stop_flag.clone();
@@ -639,34 +869,47 @@ impl RecordingPillView {
             let finished = cx
                 .background_executor()
                 .spawn(async move {
+                    std::fs::create_dir_all(&save_dir)
+                        .map_err(|e| format!("cannot create save folder: {e}"))?;
                     std::thread::sleep(Duration::from_millis(80));
                     let frame_interval = Duration::from_millis(1000 / RECORD_FPS as u64);
                     let mut recorder: Option<VideoRecorder> = None;
                     let mut last_frame: Option<CapturedImage> = None;
+                    let mut last_err: Option<String> = None;
                     while !bg_stop.load(Ordering::Acquire) {
                         let tick_start = Instant::now();
-                        if let Ok(frame) = capture_screen(rect, include_cursor) {
-                            let rec = recorder.get_or_insert_with(|| {
-                                VideoRecorder::start(
-                                    &save_dir,
-                                    &stem,
-                                    frame.width,
-                                    frame.height,
-                                    RECORD_FPS,
-                                )
-                            });
-                            let push_ok = rec.push_rgba_frame(&frame).is_ok();
-                            last_frame = Some(frame);
-                            if !push_ok {
-                                break;
+                        match capture_screen(rect, include_cursor) {
+                            Ok(frame) => {
+                                let rec = recorder.get_or_insert_with(|| {
+                                    VideoRecorder::start(
+                                        &save_dir,
+                                        &stem,
+                                        frame.width,
+                                        frame.height,
+                                        RECORD_FPS,
+                                    )
+                                });
+                                let push_res = rec.push_rgba_frame(&frame);
+                                last_frame = Some(frame);
+                                if let Err(e) = push_res {
+                                    last_err = Some(e);
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
                             }
                         }
                         if let Some(rem) = frame_interval.checked_sub(tick_start.elapsed()) {
                             std::thread::sleep(rem);
                         }
                     }
-                    let path = recorder.and_then(|r| r.finalize().ok());
-                    (path, last_frame)
+                    let Some(rec) = recorder else {
+                        return Err(last_err
+                            .unwrap_or_else(|| "no video frames were captured".to_string()));
+                    };
+                    let path = rec.finalize()?;
+                    Ok::<_, String>((path, last_frame))
                 })
                 .await;
 
@@ -678,7 +921,7 @@ impl RecordingPillView {
                     v.stopping = true;
                 });
                 match finished {
-                    (Some(path), last_frame) => {
+                    Ok((path, last_frame)) => {
                         if copy_to_clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 path.display().to_string(),
@@ -702,7 +945,18 @@ impl RecordingPillView {
                             cx,
                         );
                     }
-                    _ => cx.quit(),
+                    Err(err) => {
+                        ErrorToastView::open(
+                            &platform,
+                            metrics,
+                            bg_theme,
+                            bg_catalog,
+                            true,
+                            err,
+                            Some(pill_window),
+                            cx,
+                        );
+                    }
                 }
             });
         })
@@ -759,6 +1013,7 @@ impl Render for RecordingPillView {
             rgba(0x00000033)
         };
         let text = rgb(self.theme.panel_text);
+        let style = compute_recording_pill_style(ui_scale_for_font(self.theme.plain_font_size));
 
         div()
             .id("recording-pill-root")
@@ -770,21 +1025,27 @@ impl Render for RecordingPillView {
             }))
             .w_full()
             .h_full()
-            .px(px(12.0))
-            .rounded(px(19.0))
+            .px(px(style.pad_x))
+            .rounded(px(style.radius))
             .bg(bg)
             .border_1()
             .border_color(border)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(style.outer_gap))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(dot_color))
+                    .gap(px(style.inner_gap))
+                    .child(
+                        div()
+                            .w(px(style.dot_size))
+                            .h(px(style.dot_size))
+                            .rounded(px(99.0))
+                            .bg(dot_color),
+                    )
                     .child(
                         div()
                             .text_size(px((self.theme.plain_font_size * 1.04).round().max(12.5)))
@@ -795,9 +1056,9 @@ impl Render for RecordingPillView {
             .child(
                 div()
                     .id("recording-stop-btn")
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(10.0))
+                    .px(px(style.stop_pad_x))
+                    .py(px(style.stop_pad_y))
+                    .rounded(px(style.stop_radius))
                     .bg(rgb(0xd93025))
                     .hover(|s| s.bg(rgb(0xef4444)))
                     .cursor_pointer()
@@ -1006,7 +1267,7 @@ pub fn render_options_card(
         .child(row(
             "opt-clipboard",
             settings.copy_to_clipboard,
-            catalog.tr("Copy to Clipboard").to_string(),
+            catalog.tr("Copy File Path").to_string(),
             OptionsAction::ToggleClipboard,
             cb,
         ))
@@ -1022,8 +1283,8 @@ pub fn render_options_card(
 mod tests {
     use super::*;
     use gpui::{
-        Application, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-        PlatformInput, Point,
+        Application, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, PlatformInput, Point,
     };
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -1090,6 +1351,11 @@ mod tests {
         let _ = cx.update_window(win, |_, window, cx| {
             window.dispatch_event(ev, cx);
         });
+    }
+
+    fn click_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle, x: f32, y: f32) {
+        dispatch_win(cx, win, mouse_down(MouseButton::Left, x, y));
+        dispatch_win(cx, win, mouse_up(MouseButton::Left, x, y));
     }
 
     #[test]
@@ -1169,19 +1435,19 @@ mod tests {
                         assert!(v.hovered, "mouse_move inside CornerThumbView must set hovered");
                     });
 
-                    // Click Copy button (bottom action strip)
+                    // Click Copy Path button (bottom action strip)
                     let bottom_y = rect.height - 20.0;
                     let mut copied = false;
                     let mut x = 80.0;
                     while x < rect.width - 70.0 {
-                        dispatch_win(cx, win, mouse_down(MouseButton::Left, x, bottom_y));
+                        click_win(cx, win, x, bottom_y);
                         copied = handle.update(cx, |v, _, _| v.copied).unwrap();
                         if copied {
                             break;
                         }
                         x += 12.0;
                     }
-                    assert!(copied, "Copy button must set copied=true");
+                    assert!(copied, "Copy Path button must set copied=true");
                     draw_win(cx, win);
 
                     let clip_text = cx
@@ -1198,11 +1464,7 @@ mod tests {
                     .detach();
 
                     passed_run.set(true);
-                    dispatch_win(
-                        cx,
-                        win,
-                        mouse_down(MouseButton::Left, rect.width - 19.0, bottom_y),
-                    );
+                    click_win(cx, win, rect.width - 19.0, bottom_y);
                 })
                 .detach();
             });
@@ -1319,11 +1581,7 @@ mod tests {
 
                     // Trash button sits immediately left of the 22px x button + 4px gap + 8px pad
                     let bottom_y = rect.height - 20.0;
-                    dispatch_win(
-                        cx,
-                        win,
-                        mouse_down(MouseButton::Left, rect.width - 52.0, bottom_y),
-                    );
+                    click_win(cx, win, rect.width - 52.0, bottom_y);
                 })
                 .detach();
             });
@@ -1334,6 +1592,77 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn corner_thumb_trash_drag_off_aborts_destructive_action() {
+        let tmp = temp_dir("corner_thumb_drag_off");
+        let shot_path = tmp.join("Screenshot_keep.png");
+        std::fs::write(&shot_path, b"keep-me").unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+        let saved = shot_path.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = DesktopMetrics::default();
+            let theme = HaikuTheme::light();
+            let rect =
+                compute_corner_thumbnail_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(rect.x), px(rect.y)),
+                    size(px(rect.width), px(rect.height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let open_task = cx.open_window(opts, move |window, cx| {
+                cx.new(|cx| {
+                    CornerThumbView::new(
+                        theme,
+                        Catalog::load_for_locale(Some("en")),
+                        saved,
+                        (120, 120),
+                        None,
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                draw_win(cx, win);
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                draw_win(cx, win);
+
+                // Press mouse down on Trash button, drag away, then release outside:
+                // must NOT delete the file!
+                let bottom_y = rect.height - 20.0;
+                let trash_x = rect.width - 52.0;
+                dispatch_win(cx, win, mouse_down(MouseButton::Left, trash_x, bottom_y));
+                dispatch_win(cx, win, mouse_move(10.0, 10.0));
+                dispatch_win(cx, win, mouse_up(MouseButton::Left, 10.0, 10.0));
+                draw_win(cx, win);
+
+                passed_run.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        assert!(
+            shot_path.exists(),
+            "dragging off Trash before mouse-up must abort deletion"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1679,6 +2008,192 @@ mod tests {
             })
             .expect("Deskbar tray stop IPC must finalize and save Recording_* video file");
         assert!(std::fs::metadata(&saved_vid).unwrap().len() > 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn error_toast_formats_detail_supports_drag_off_and_closes_on_click() {
+        let en = Catalog::load_for_locale(Some("en"));
+        assert_eq!(format_error_detail(&en, "   \n\t "), "Could not save capture.");
+        assert_eq!(
+            format_error_detail(&en, "disk\nfull\tnow"),
+            "disk full now"
+        );
+        let long = "x".repeat(200);
+        let formatted = format_error_detail(&en, &long);
+        assert!(formatted.ends_with('…'));
+        assert!(formatted.chars().count() <= 120);
+
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_run = timed_out.clone();
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = DesktopMetrics::default();
+            let theme = HaikuTheme::dark();
+            let rect = compute_error_toast_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(rect.x), px(rect.y)),
+                    size(px(rect.width), px(rect.height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let open_task = cx.open_window(opts, move |window, cx| {
+                cx.new(|cx| {
+                    ErrorToastView::new(
+                        theme,
+                        Catalog::load_for_locale(Some("en")),
+                        false,
+                        "Permission denied".to_string(),
+                        window,
+                        cx,
+                    )
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                draw_win(cx, win);
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                draw_win(cx, win);
+
+                // Hover pauses auto-dismiss
+                dispatch_win(cx, win, mouse_move(rect.width * 0.5, rect.height * 0.5));
+                let _ = handle.update(cx, |v, _, _| assert!(v.hovered));
+
+                // Drag-off on Close button does NOT dismiss
+                let close_x = rect.width - 32.0;
+                let close_y = 24.0;
+                dispatch_win(cx, win, mouse_down(MouseButton::Left, close_x, close_y));
+                dispatch_win(cx, win, mouse_move(10.0, rect.height - 10.0));
+                dispatch_win(
+                    cx,
+                    win,
+                    mouse_up(MouseButton::Left, 10.0, rect.height - 10.0),
+                );
+                draw_win(cx, win);
+                assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    timed_out_run.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+
+                passed_run.set(true);
+                click_win(cx, win, close_x, close_y);
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        assert!(
+            !timed_out.get(),
+            "clicking Close on ErrorToastView must dismiss and quit cleanly"
+        );
+    }
+
+    #[test]
+    fn recording_pill_error_opens_error_toast_instead_of_silent_quit() {
+        let tmp = temp_dir("rec_pill_err");
+        // Using a regular file as save_dir forces create_dir_all to fail deterministically.
+        let blocking_file = tmp.join("not_a_dir");
+        std::fs::write(&blocking_file, b"blocker").unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let saw_error_toast = Rc::new(Cell::new(false));
+        let saw_error_toast_run = saw_error_toast.clone();
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_run = timed_out.clone();
+        let invalid_save_dir = blocking_file.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = DesktopMetrics::default();
+            let theme = HaikuTheme::light();
+            let pill_rect =
+                compute_recording_pill_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(pill_rect.x), px(pill_rect.y)),
+                    size(px(pill_rect.width), px(pill_rect.height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let open_task = cx.open_window(opts, move |window, cx| {
+                cx.new(|cx| {
+                    RecordingPillView::new(
+                        plat_run,
+                        metrics,
+                        theme,
+                        Catalog::load_for_locale(Some("en")),
+                        invalid_save_dir,
+                        Some(CaptureRect {
+                            x: 0,
+                            y: 0,
+                            w: 160,
+                            h: 120,
+                        }),
+                        false,
+                        false,
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let pill_win: AnyWindowHandle = handle.into();
+                draw_win(cx, pill_win);
+
+                // Poll for ErrorToastView window replacing the pill window
+                let mut toast_win = None;
+                for _ in 0..40 {
+                    let wins = cx.update(|cx| cx.windows());
+                    if let Some(&w) = wins.iter().find(|&&w| w != pill_win) {
+                        toast_win = Some(w);
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                }
+                let toast_win = toast_win
+                    .expect("recording error must open ErrorToastView instead of silently quitting");
+                draw_win(cx, toast_win);
+                saw_error_toast_run.set(true);
+
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    timed_out_run.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+
+                dispatch_win(cx, toast_win, key_down("escape"));
+            })
+            .detach();
+        });
+
+        assert!(
+            saw_error_toast.get(),
+            "RecordingPillView error must show ErrorToastView"
+        );
+        assert!(
+            !timed_out.get(),
+            "Escape on ErrorToastView must dismiss cleanly"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

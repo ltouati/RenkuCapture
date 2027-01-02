@@ -447,16 +447,22 @@ pub fn capture_screen(
     }
 }
 
-/// Opens the native Haiku folder picker (`filepanel -l -k d`) and returns the
-/// selected directory path (blocking; call off the UI thread).
-pub fn pick_save_folder(initial_dir: &Path) -> Option<PathBuf> {
+/// Opens the native Haiku folder picker (`filepanel -l -k d`) with the
+/// localized window `title` and returns the selected directory path
+/// (blocking; call off the UI thread).
+pub fn pick_save_folder(initial_dir: &Path, title: &str) -> Option<PathBuf> {
     let dir_arg = if initial_dir.is_dir() {
         initial_dir.to_path_buf()
     } else {
         renku_kit::user_home_dir("/boot/home")
     };
+    let title_arg = if title.trim().is_empty() {
+        "Choose Save Folder"
+    } else {
+        title
+    };
     let output = Command::new("/boot/system/bin/filepanel")
-        .args(["-l", "-1", "-k", "d", "-t", "Choose Save Folder", "-d"])
+        .args(["-l", "-1", "-k", "d", "-t", title_arg, "-d"])
         .arg(&dir_arg)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

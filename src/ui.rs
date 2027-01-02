@@ -13,8 +13,8 @@
 #![forbid(unsafe_code)]
 
 use crate::surfaces::{
-    CornerThumbView, OptionsAction, RecordingPillView, render_options_card, timestamp_stem,
-    to_gpui_image,
+    CornerThumbView, ErrorToastView, OptionsAction, RecordingPillView, render_options_card,
+    timestamp_stem, to_gpui_image,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -31,8 +31,9 @@ use renku_capture::capture::{
 };
 use renku_capture::hud_layout::{
     DesktopMetrics, LogicalRect, compute_hud_bar_rect, compute_options_popover_rect,
-    floating_hud_window_flags, fullscreen_overlay_window_flags, logical_to_physical_rect,
-    physical_to_logical_rect, ui_scale_for_font,
+    compute_selection_badge_style, compute_window_pill_style, floating_hud_window_flags,
+    fullscreen_overlay_window_flags, logical_to_physical_rect, physical_to_logical_rect,
+    ui_scale_for_font,
 };
 use renku_capture::i18n::Catalog;
 use renku_capture::platform::{
@@ -434,6 +435,7 @@ fn render_hud_bar_strip(
 fn apply_options_action(
     settings: &mut CaptureSettings,
     settings_path: &Path,
+    catalog: &Catalog,
     action: OptionsAction,
     on_folder_picked: impl FnOnce(std::path::PathBuf, &mut App) + 'static,
     cx: &mut App,
@@ -445,10 +447,11 @@ fn apply_options_action(
         }
         OptionsAction::ChooseFolder => {
             let initial = settings.save_dir.clone();
+            let title = catalog.tr("Choose Save Folder").to_string();
             cx.spawn(async move |cx| {
                 let picked = cx
                     .background_executor()
-                    .spawn(async move { pick_save_folder(&initial) })
+                    .spawn(async move { pick_save_folder(&initial, &title) })
                     .await;
                 if let Some(dir) = picked {
                     cx.update(|cx| on_folder_picked(dir, cx));
@@ -507,7 +510,8 @@ fn execute_still_capture(
             .background_executor()
             .spawn(async move {
                 let shot = capture_screen(phys_rect, include_cursor)?;
-                let _ = std::fs::create_dir_all(&save_dir);
+                std::fs::create_dir_all(&save_dir)
+                    .map_err(|e| format!("cannot create save folder: {e}"))?;
                 let path = unique_output_path(&save_dir, &timestamp_stem("Screenshot"), "png");
                 shot.save_png_atomic(&path)?;
                 Ok::<_, String>((shot, path))
@@ -534,8 +538,17 @@ fn execute_still_capture(
                     cx,
                 );
             }
-            Err(_) => {
-                cx.quit();
+            Err(err) => {
+                ErrorToastView::open(
+                    &platform,
+                    metrics,
+                    theme,
+                    catalog,
+                    false,
+                    err,
+                    Some(old_window),
+                    cx,
+                );
             }
         });
     })
@@ -905,6 +918,7 @@ impl Render for StandaloneOptionsView {
                         apply_options_action(
                             &mut hud.settings,
                             &hud.settings_path.clone(),
+                            &hud.catalog.clone(),
                             action,
                             move |picked_dir, cx| {
                                 let _ = p2.update(cx, |h, cx| {
@@ -1394,7 +1408,8 @@ impl Render for OverlayView {
                     let (phys_w, phys_h) = self.phys_screen;
                     let phys = logical_to_physical_rect(r, self.metrics.scale_factor, phys_w, phys_h);
                     let dim_badge: SharedString = format!("{} × {}", phys.w, phys.h).into();
-                    let badge_y = if ry >= 34.0 { ry - 30.0 } else { ry + 10.0 };
+                    let badge = compute_selection_badge_style(ui_scale);
+                    let badge_y = badge.top_for_anchor(ry);
                     let handle_dot = |hx: f32, hy: f32| {
                         div()
                             .absolute()
@@ -1430,9 +1445,9 @@ impl Render for OverlayView {
                             .absolute()
                             .left(px(rx))
                             .top(px(badge_y))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
+                            .px(px(badge.pad_x))
+                            .py(px(badge.pad_y))
+                            .rounded(px(badge.radius))
                             .bg(rgba(0x14181ee6))
                             .border_1()
                             .border_color(rgba(0xffffff28))
@@ -1451,7 +1466,8 @@ impl Render for OverlayView {
                     let lr = physical_to_logical_rect(win.rect, self.metrics.scale_factor);
                     let label: SharedString =
                         format_window_capture_hint(&self.catalog, &win.title).into();
-                    let pill_y = if lr.y >= 38 { lr.y as f32 - 34.0 } else { lr.y as f32 + 12.0 };
+                    let pill = compute_window_pill_style(ui_scale);
+                    let pill_y = pill.top_for_anchor(lr.y as f32);
                     el.child(
                         div()
                             .absolute()
@@ -1467,11 +1483,11 @@ impl Render for OverlayView {
                     .child(
                         div()
                             .absolute()
-                            .left(px(lr.x as f32 + 8.0))
+                            .left(px(lr.x as f32 + (8.0 * ui_scale).round()))
                             .top(px(pill_y))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
+                            .px(px(pill.pad_x))
+                            .py(px(pill.pad_y))
+                            .rounded(px(pill.radius))
                             .bg(rgba(0x14181eee))
                             .border_1()
                             .border_color(rgba(0xffffff28))
@@ -1525,6 +1541,7 @@ impl Render for OverlayView {
                                     apply_options_action(
                                         &mut this.settings,
                                         &this.settings_path.clone(),
+                                        &this.catalog.clone(),
                                         action,
                                         move |picked, cx| {
                                             let _ = e3.update(cx, |o, cx| {
@@ -2534,25 +2551,124 @@ mod tests {
         );
         for loc in ["de", "es", "fr", "ja"] {
             let cat = Catalog::load_for_locale(Some(loc));
-            assert_ne!(
-                cat.tr("3 Seconds"),
+            for key in [
                 "3 Seconds",
-                "'{loc}' must translate '3 Seconds'"
-            );
-            assert_ne!(
-                cat.tr("Click to capture"),
                 "Click to capture",
-                "'{loc}' must translate 'Click to capture'"
-            );
-            assert_ne!(
-                cat.tr("Saved {ext}"),
                 "Saved {ext}",
-                "'{loc}' must translate 'Saved {{ext}}'"
-            );
+                "Copy File Path",
+                "Copy Path",
+                "Choose Save Folder",
+                "Capture Failed",
+                "Recording Failed",
+                "Could not save capture.",
+                "Close",
+            ] {
+                assert_ne!(cat.tr(key), key, "'{loc}' must translate '{key}'");
+            }
             assert!(
                 cat.tr("Saved {ext}").contains("{ext}"),
                 "'{loc}' translation of 'Saved {{ext}}' must preserve '{{ext}}' placeholder"
             );
         }
+    }
+
+    #[test]
+    fn still_capture_error_opens_error_toast_instead_of_silent_quit() {
+        let tmp = temp_test_dir("still_err_toast");
+        // Regular file as save_dir forces create_dir_all to fail deterministically.
+        let blocking_file = tmp.join("not_a_dir");
+        std::fs::write(&blocking_file, b"blocker").unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(100_000);
+        let plat_run = platform.clone();
+        let saw_error_toast = Rc::new(Cell::new(false));
+        let saw_error_toast_run = saw_error_toast.clone();
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_run = timed_out.clone();
+        let invalid_save_dir = blocking_file.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let metrics = default_metrics();
+            let theme = HaikuTheme::light();
+            let hud = compute_hud_bar_rect(metrics, ui_scale_for_font(theme.plain_font_size));
+            let settings = CaptureSettings {
+                save_dir: invalid_save_dir,
+                timer: TimerDelay::None,
+                include_cursor: false,
+                copy_to_clipboard: false,
+                remember_selection: false,
+                last_selection: None,
+            };
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(hud.x), px(hud.y)),
+                    size(px(hud.width), px(hud.height)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let open_task = cx.open_window(opts, move |window, cx| {
+                cx.new(|cx| {
+                    HudBarView::new(
+                        plat_run,
+                        metrics,
+                        theme,
+                        Catalog::load_for_locale(Some("en")),
+                        CaptureMode::FullScreen,
+                        settings,
+                        AutoAction::None,
+                        window,
+                        cx,
+                    )
+                })
+            });
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let hud_win: AnyWindowHandle = handle.into();
+                draw_win(cx, hud_win);
+
+                let _ = handle.update(cx, |v, window, cx| {
+                    v.trigger_capture(window, cx);
+                });
+
+                // Poll for ErrorToastView window replacing the HUD bar window
+                let mut toast_win = None;
+                for _ in 0..40 {
+                    let wins = cx.update(|cx| cx.windows());
+                    if let Some(&w) = wins.iter().find(|&&w| w != hud_win) {
+                        toast_win = Some(w);
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                }
+                let toast_win = toast_win
+                    .expect("capture failure must open ErrorToastView instead of silently quitting");
+                draw_win(cx, toast_win);
+                saw_error_toast_run.set(true);
+
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    timed_out_run.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+
+                dispatch_win(cx, toast_win, key_down("escape"));
+            })
+            .detach();
+        });
+
+        assert!(
+            saw_error_toast.get(),
+            "still capture failure must open ErrorToastView"
+        );
+        assert!(
+            !timed_out.get(),
+            "Escape on ErrorToastView must dismiss cleanly"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

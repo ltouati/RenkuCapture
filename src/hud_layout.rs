@@ -13,8 +13,10 @@ pub const HUD_BAR_WIDTH: f32 = 760.0;
 pub const HUD_BAR_HEIGHT: f32 = 56.0;
 pub const OPTIONS_POPOVER_WIDTH: f32 = 272.0;
 pub const OPTIONS_POPOVER_HEIGHT: f32 = 396.0;
-pub const CORNER_THUMB_WIDTH: f32 = 264.0;
-pub const CORNER_THUMB_HEIGHT: f32 = 186.0;
+pub const CORNER_THUMB_WIDTH: f32 = 308.0;
+pub const CORNER_THUMB_HEIGHT: f32 = 196.0;
+pub const ERROR_TOAST_WIDTH: f32 = 340.0;
+pub const ERROR_TOAST_HEIGHT: f32 = 96.0;
 pub const RECORDING_PILL_WIDTH: f32 = 184.0;
 pub const RECORDING_PILL_HEIGHT: f32 = 40.0;
 
@@ -163,12 +165,7 @@ pub fn compute_options_popover_rect(
     }
 }
 
-/// Floating 30-second corner thumbnail anchored in the bottom-right corner,
-/// staying clear of Bottom or RightBottom Deskbar.
-pub fn compute_corner_thumbnail_rect(m: DesktopMetrics, ui_scale: f32) -> LogicalRect {
-    let s = clamp_ui_scale(ui_scale);
-    let w = (CORNER_THUMB_WIDTH * s).min((m.screen_width - EDGE_MARGIN * 2.0).max(200.0));
-    let h = (CORNER_THUMB_HEIGHT * s).min((m.screen_height - EDGE_MARGIN * 2.0).max(150.0));
+fn compute_bottom_right_rect(m: DesktopMetrics, w: f32, h: f32) -> LogicalRect {
     let x = match m.deskbar_edge {
         DeskbarEdge::RightBottom => (m.deskbar_left - w - EDGE_MARGIN).max(EDGE_MARGIN),
         _ => (m.screen_width - w - EDGE_MARGIN).max(EDGE_MARGIN),
@@ -182,6 +179,100 @@ pub fn compute_corner_thumbnail_rect(m: DesktopMetrics, ui_scale: f32) -> Logica
         y: y.round(),
         width: w.round(),
         height: h.round(),
+    }
+}
+
+/// Floating 30-second corner thumbnail anchored in the bottom-right corner,
+/// staying clear of Bottom or RightBottom Deskbar.
+pub fn compute_corner_thumbnail_rect(m: DesktopMetrics, ui_scale: f32) -> LogicalRect {
+    let s = clamp_ui_scale(ui_scale);
+    let w = (CORNER_THUMB_WIDTH * s).min((m.screen_width - EDGE_MARGIN * 2.0).max(200.0));
+    let h = (CORNER_THUMB_HEIGHT * s).min((m.screen_height - EDGE_MARGIN * 2.0).max(150.0));
+    compute_bottom_right_rect(m, w, h)
+}
+
+/// Floating bottom-right error toast anchored clear of Bottom or RightBottom
+/// Deskbar so capture/recording failures are never silently dropped.
+pub fn compute_error_toast_rect(m: DesktopMetrics, ui_scale: f32) -> LogicalRect {
+    let s = clamp_ui_scale(ui_scale);
+    let w = (ERROR_TOAST_WIDTH * s).min((m.screen_width - EDGE_MARGIN * 2.0).max(240.0));
+    let h = (ERROR_TOAST_HEIGHT * s).min((m.screen_height - EDGE_MARGIN * 2.0).max(76.0));
+    compute_bottom_right_rect(m, w, h)
+}
+
+/// Scaled metrics for floating overlay pills (`W × H` selection dimensions and
+/// window-picker title hints) so they stay clear of selection borders at 18pt+.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayBadgeStyle {
+    pub offset_above: f32,
+    pub min_top_clearance: f32,
+    pub inside_offset: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub radius: f32,
+}
+
+impl OverlayBadgeStyle {
+    /// Computes the badge's `y` coordinate anchored above `anchor_y` when space
+    /// permits, or tucked inside the top edge otherwise.
+    pub fn top_for_anchor(self, anchor_y: f32) -> f32 {
+        if anchor_y >= self.min_top_clearance {
+            anchor_y - self.offset_above
+        } else {
+            anchor_y + self.inside_offset
+        }
+    }
+}
+
+pub fn compute_selection_badge_style(ui_scale: f32) -> OverlayBadgeStyle {
+    let s = clamp_ui_scale(ui_scale);
+    OverlayBadgeStyle {
+        offset_above: (30.0 * s).round(),
+        min_top_clearance: (34.0 * s).round(),
+        inside_offset: (10.0 * s).round(),
+        pad_x: (8.0 * s).round(),
+        pad_y: (3.0 * s).round(),
+        radius: (6.0 * s).round(),
+    }
+}
+
+pub fn compute_window_pill_style(ui_scale: f32) -> OverlayBadgeStyle {
+    let s = clamp_ui_scale(ui_scale);
+    OverlayBadgeStyle {
+        offset_above: (34.0 * s).round(),
+        min_top_clearance: (38.0 * s).round(),
+        inside_offset: (12.0 * s).round(),
+        pad_x: (10.0 * s).round(),
+        pad_y: (4.0 * s).round(),
+        radius: (8.0 * s).round(),
+    }
+}
+
+/// Scaled internal chrome metrics for `RecordingPillView` so padding, radius,
+/// and status indicator dot scale proportionally with `ui_scale`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordingPillStyle {
+    pub pad_x: f32,
+    pub radius: f32,
+    pub outer_gap: f32,
+    pub inner_gap: f32,
+    pub dot_size: f32,
+    pub stop_pad_x: f32,
+    pub stop_pad_y: f32,
+    pub stop_radius: f32,
+}
+
+pub fn compute_recording_pill_style(ui_scale: f32) -> RecordingPillStyle {
+    let s = clamp_ui_scale(ui_scale);
+    RecordingPillStyle {
+        pad_x: (12.0 * s).round(),
+        radius: (19.0 * s).round(),
+        outer_gap: (8.0 * s).round(),
+        inner_gap: (7.0 * s).round(),
+        dot_size: (9.0 * s).round(),
+        stop_pad_x: (10.0 * s).round(),
+        stop_pad_y: (4.0 * s).round(),
+        stop_radius: (10.0 * s).round(),
     }
 }
 
@@ -364,5 +455,76 @@ mod tests {
 
         let overlay = fullscreen_overlay_window_flags();
         assert_eq!(overlay.0 & renku_window::WindowFlags::TRANSPARENT.0, 0);
+    }
+
+    #[test]
+    fn overlay_badges_and_recording_pill_scale_cleanly_at_18pt() {
+        let s12 = ui_scale_for_font(12.0);
+        let s18 = ui_scale_for_font(18.0);
+        assert_eq!(s12, 1.0);
+        assert_eq!(s18, 1.5);
+
+        let sel_12 = compute_selection_badge_style(s12);
+        let sel_18 = compute_selection_badge_style(s18);
+        assert_eq!(sel_12.offset_above, 30.0);
+        assert_eq!(sel_18.offset_above, 45.0);
+        assert_eq!(sel_18.min_top_clearance, 51.0);
+        // At 18pt, rendered pill height (~17px text * 1.25 + 2 * pad_y + 2px border)
+        // must stay strictly above the selection border (no overlap!).
+        let sel_18_est_height = (18.0 * 0.92_f32).round() * 1.25 + sel_18.pad_y * 2.0 + 2.0;
+        let ry = 120.0;
+        assert!(
+            sel_18.top_for_anchor(ry) + sel_18_est_height < ry,
+            "18pt selection WxH badge must clear top border without overlapping"
+        );
+        // When near top edge, falls inside cleanly.
+        assert_eq!(sel_18.top_for_anchor(20.0), 20.0 + sel_18.inside_offset);
+
+        let win_12 = compute_window_pill_style(s12);
+        let win_18 = compute_window_pill_style(s18);
+        assert_eq!(win_12.offset_above, 34.0);
+        assert_eq!(win_18.offset_above, 51.0);
+        let win_18_est_height = 18.0 * 1.25 + win_18.pad_y * 2.0 + 2.0;
+        assert!(
+            win_18.top_for_anchor(ry) + win_18_est_height < ry,
+            "18pt window title pill must clear window top border without overlapping"
+        );
+
+        let pill_12 = compute_recording_pill_style(s12);
+        let pill_18 = compute_recording_pill_style(s18);
+        assert_eq!(pill_12.pad_x, 12.0);
+        assert_eq!(pill_12.dot_size, 9.0);
+        assert_eq!(pill_12.radius, 19.0);
+        assert_eq!(pill_18.pad_x, 18.0);
+        assert_eq!(pill_18.dot_size, 14.0);
+        assert_eq!(pill_18.radius, 29.0);
+        assert_eq!(pill_18.stop_pad_x, 15.0);
+        assert_eq!(pill_18.stop_pad_y, 6.0);
+        assert_eq!(pill_18.stop_radius, 15.0);
+    }
+
+    #[test]
+    fn error_toast_clears_bottom_and_right_bottom_deskbar() {
+        let m_bottom = DesktopMetrics {
+            screen_width: 1280.0,
+            screen_height: 800.0,
+            deskbar_edge: DeskbarEdge::Bottom,
+            deskbar_left: 0.0,
+            deskbar_top: 760.0,
+            deskbar_right: 1279.0,
+            deskbar_bottom: 799.0,
+            scale_factor: 1.0,
+        };
+        let r = compute_error_toast_rect(m_bottom, ui_scale_for_font(18.0));
+        assert!(r.y + r.height < m_bottom.deskbar_top);
+        assert_eq!(r.width, (ERROR_TOAST_WIDTH * 1.5).round());
+
+        let m_rb = DesktopMetrics {
+            deskbar_edge: DeskbarEdge::RightBottom,
+            deskbar_left: 1100.0,
+            ..m_bottom
+        };
+        let r2 = compute_error_toast_rect(m_rb, 1.0);
+        assert!(r2.x + r2.width <= m_rb.deskbar_left);
     }
 }

@@ -18,9 +18,14 @@ None	Capture		なし
 10 Seconds	Capture		10秒
 Show Mouse Pointer	Capture		マウスポインタを表示
 Remember Last Selection	Capture		前回の選択範囲を記憶
-Copy to Clipboard	Capture		クリップボードにコピー
-Copy	Capture		コピー
+Copy File Path	Capture		ファイルパスをコピー
+Copy Path	Capture		パスをコピー
 Copied!	Capture		コピー済み
 Trash	Capture		ゴミ箱
 Click to capture	Capture		クリックしてキャプチャ
 Saved {ext}	Capture		{ext} を保存しました
+Choose Save Folder	Capture		保存先フォルダを選択
+Capture Failed	Capture		キャプチャに失敗しました
+Recording Failed	Capture		録画に失敗しました
+Could not save capture.	Capture		キャプチャを保存できませんでした。
+Close	Capture		閉じる

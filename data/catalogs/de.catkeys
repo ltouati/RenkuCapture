@@ -18,9 +18,14 @@ None	Capture		Keiner
 10 Seconds	Capture		10 Sekunden
 Show Mouse Pointer	Capture		Mauszeiger anzeigen
 Remember Last Selection	Capture		Letzte Auswahl merken
-Copy to Clipboard	Capture		In Zwischenablage kopieren
-Copy	Capture		Kopieren
+Copy File Path	Capture		Dateipfad kopieren
+Copy Path	Capture		Pfad kopieren
 Copied!	Capture		Kopiert!
 Trash	Capture		Papierkorb
 Click to capture	Capture		Zum Aufnehmen klicken
 Saved {ext}	Capture		{ext} gespeichert
+Choose Save Folder	Capture		Speicherordner wählen
+Capture Failed	Capture		Aufnahme fehlgeschlagen
+Recording Failed	Capture		Aufzeichnung fehlgeschlagen
+Could not save capture.	Capture		Aufnahme konnte nicht gespeichert werden.
+Close	Capture		Schließen

@@ -18,9 +18,14 @@ None	Capture		Ninguno
 10 Seconds	Capture		10 segundos
 Show Mouse Pointer	Capture		Mostrar el cursor
 Remember Last Selection	Capture		Recordar última selección
-Copy to Clipboard	Capture		Copiar al portapapeles
-Copy	Capture		Copiar
+Copy File Path	Capture		Copiar ruta del archivo
+Copy Path	Capture		Copiar ruta
 Copied!	Capture		¡Copiado!
 Trash	Capture		Papelera
 Click to capture	Capture		Clic para capturar
 Saved {ext}	Capture		{ext} guardado
+Choose Save Folder	Capture		Elegir carpeta de destino
+Capture Failed	Capture		Error al capturar
+Recording Failed	Capture		Error al grabar
+Could not save capture.	Capture		No se pudo guardar la captura.
+Close	Capture		Cerrar
